@@ -259,7 +259,7 @@ function cleanupNewsletterDuplicates() {
   }
 
   // Now run cleanup
-  cleanUpDuplicates();
+  trashSelectedDuplicates(); // shows a preview and asks before trashing
 }
 ```
 

@@ -95,7 +95,7 @@ Get started with Gmail Analyzer in 5 minutes!
 1. Gmail Analyzer → Find Unsubscribe Links
 2. Open "Unsubscribe Links" sheet
 3. Check boxes next to unwanted subscriptions
-4. Gmail Analyzer → Bulk Unsubscribe
+4. Gmail Analyzer → Archive Selected Unsubscribe Emails
 5. View → Logs to see unsubscribe URLs
 6. Visit each URL to complete unsubscription
 ```
@@ -130,7 +130,7 @@ Get started with Gmail Analyzer in 5 minutes!
 3. Open "Duplicate Emails" sheet
 4. Review groups (oldest in each group unchecked by default)
 5. Adjust checkboxes if needed
-6. Gmail Analyzer → Clean Up Duplicates
+6. Gmail Analyzer → Trash Selected Duplicates…
 7. Choose DELETE or ARCHIVE
 ```
 

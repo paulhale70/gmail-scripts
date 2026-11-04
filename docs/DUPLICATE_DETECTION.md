@@ -127,7 +127,7 @@ Group 1 (3 emails):
 
 ### Step 4: Clean Up
 
-**Menu:** Gmail Analyzer > 🧹 Clean Up Duplicates
+**Menu:** Gmail Analyzer > 🗑️ Trash Selected Duplicates… (or 🗂️ Archive Selected Duplicates…)
 
 1. Click the menu option
 2. Confirm you want to proceed
@@ -289,7 +289,7 @@ function bulkDeleteAllDuplicates() {
   }
 
   // Run cleanup
-  cleanUpDuplicates();
+  trashSelectedDuplicates(); // shows a preview and asks before trashing
 }
 ```
 
@@ -486,7 +486,7 @@ findDuplicateEmails(90);
 // 2. Open "Duplicate Emails" sheet
 // 3. Filter by sender (manually or use script)
 // 4. Review groups
-// 5. Run "Clean Up Duplicates"
+// 5. Run "Trash Selected Duplicates…"
 // 6. Choose DELETE
 ```
 
@@ -499,7 +499,7 @@ findDuplicateEmails(180);
 // 2. Open "Duplicate Emails" sheet
 // 3. Filter rows where Type = "FORWARDED"
 // 4. Select all forwarded duplicates
-// 5. Run "Clean Up Duplicates"
+// 5. Run "Trash Selected Duplicates…"
 // 6. Choose ARCHIVE
 ```
 
@@ -518,7 +518,7 @@ function monthlyDuplicateCleanup() {
     .getSheetByName('Duplicate Emails');
 
   // Auto-delete all checked duplicates
-  cleanUpDuplicates();
+  trashSelectedDuplicates(); // shows a preview and asks before trashing
 
   // Send email report
   const summary = sheet.getRange(1, 1).getValue();

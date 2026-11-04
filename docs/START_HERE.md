@@ -253,9 +253,9 @@ Step 4: Customize!
    - When you get emails
    - Activity patterns
 
-3. **🔍 Bulk Unsubscribe**
-   - Find all subscriptions
-   - Unsubscribe in bulk
+3. **🔍 Unsubscribe Helper**
+   - Find all subscriptions and their unsubscribe links
+   - Archive old newsletters in bulk
    - Clean up newsletters
 
 4. **📧 CSV Export**

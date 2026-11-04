@@ -240,7 +240,7 @@ MIN_ATTACHMENT_SIZE: 0.1,  // Ignore files under 100KB
 5. Access easily in Drive
 ```
 
-### Scenario 5: Clean Up Duplicates
+### Scenario 5: Trash Selected Duplicates
 
 **Goal:** Remove duplicate receipts/invoices
 

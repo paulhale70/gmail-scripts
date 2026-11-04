@@ -40,10 +40,10 @@ A comprehensive Google Apps Script for analyzing, managing, and automating your 
 - Calculate average emails per week from each sender
 - Discover when you receive the most emails
 
-### 📧 Bulk Unsubscribe
+### 📧 Unsubscribe Helper
 - Automatically find all emails with unsubscribe links
-- Batch process unsubscribe requests
-- Archive unwanted subscription emails
+- List every sender's unsubscribe link in one sheet
+- Archive unwanted subscription emails in bulk
 - Track and manage newsletter subscriptions
 
 ### 📤 CSV Export
@@ -212,31 +212,29 @@ Searches your inbox for emails containing unsubscribe links and creates a list w
 
 **Use Case:** Identify all newsletter and promotional subscriptions in one place.
 
-### 🗑️ Bulk Unsubscribe
+### 🗂️ Archive Selected Unsubscribe Emails
 
-**Menu:** Gmail Analyzer > 🗑️ Bulk Unsubscribe
+**Menu:** Gmail Analyzer > 🗂️ Archive Selected Unsubscribe Emails
 
 **Prerequisites:** Run "Find Unsubscribe Links" first
 
 **Steps:**
 1. Go to the "Unsubscribe Links" sheet
-2. Check the boxes next to emails you want to unsubscribe from
-3. Run this function from the menu
-4. The function will:
-   - Log all unsubscribe links (check View > Logs)
-   - Archive the selected threads
+2. Open the links in the "Unsubscribe Link" column for senders you want to leave
+3. Tick the emails you want to archive
+4. Run this from the menu and confirm
 
-**Note:** You'll need to manually click the unsubscribe links logged in the execution log. Automated clicking is not possible due to security restrictions.
+**Note:** This does **not** unsubscribe you. Apps Script can't safely click unsubscribe links for you, so open them yourself. Archived threads get the `GmailAnalyzer/processed` label and are recorded in the Activity Log, together with their unsubscribe link.
 
-**Use Case:** Clean up your inbox from unwanted subscriptions in bulk.
+**Use Case:** Clear old newsletters out of your inbox once you've unsubscribed.
 
-### 🗂️ Auto Archive/Delete
+### 🗂️ Auto-Manage Rules (Archive/Delete)
 
-**Menu:** Gmail Analyzer > 🗂️ Auto Archive/Delete
+**Menu:** Gmail Analyzer > 🔍 Preview Auto-Manage Rules / 🗂️ Run Auto-Manage Rules…
 
-Creates and executes automated rules for email management.
+Archives or trashes old mail that matches rules you define.
 
-**First Run:** Creates default rules in "Auto-Manage Rules" sheet
+**First Run:** Creates default rules in "Auto-Manage Rules" sheet (all disabled)
 
 **Default Rules (disabled by default):**
 - Delete read promotional emails older than 30 days
@@ -248,18 +246,24 @@ Creates and executes automated rules for email management.
 
 **Customization:**
 1. Go to "Auto-Manage Rules" sheet
-2. Enable rules by checking the "Enabled" column
-3. Modify queries, actions, or day thresholds as needed
-4. Add new custom rules
+2. Enable rules by ticking the "Enabled" column
+3. Modify queries, actions (DELETE or ARCHIVE) or day thresholds as needed
+4. Run **Preview Auto-Manage Rules** to see exactly which threads each rule matches. Nothing is changed.
+5. Run **Run Auto-Manage Rules…**. It shows the counts again and asks before doing anything.
+
+**How rules are applied:**
+- Your query is wrapped in parentheses before the age limit is added, so `from:a OR from:b` with 30 days becomes `(from:a OR from:b) before:<date>`. Without the parentheses, Gmail would apply the date to `from:b` only.
+- ARCHIVE rules only look in the inbox, so each run makes progress instead of re-archiving the same threads.
+- Invalid rules (unknown action, missing days) stop the run with a list of what to fix.
+- Every thread is labelled `GmailAnalyzer/processed` and logged in the Activity Log.
 
 **Gmail Query Examples:**
 - `category:promotions is:read` - Promotional emails that have been read
 - `from:example.com` - Emails from a specific domain
 - `subject:"daily digest"` - Emails with specific subject text
 - `has:attachment larger:5M` - Emails with attachments larger than 5MB
-- `is:unread older_than:30d` - Unread emails older than 30 days
 
-**Use Case:** Automatically maintain a clean inbox by removing old, read emails based on categories.
+**Use Case:** Automatically maintain a clean inbox. Install the schedules (below) to run it every night.
 
 ### 📈 Generate Reports
 
@@ -280,40 +284,38 @@ Generates a comprehensive statistical report including:
 
 **Menu:** Gmail Analyzer > 🔄 Find Duplicate Emails
 
-Scans your inbox for duplicate emails and groups them for review:
-- **Exact Duplicates:** Same sender, subject, and timestamp
-- **Near Duplicates:** Same sender/subject within 5 minutes
-- **Forwarded Chains:** Multiple "Fwd:" versions of same email
-- **CC'd/BCC'd Duplicates:** Same email received via different methods
+A duplicate is a message with the **same sender, the same subject** (ignoring Re:/Fwd:) **and the same body text** as another message, arriving within 5 minutes of it. Each message belongs to at most one group. Groups are labelled:
+- **EXACT:** all copies arrived in the same second
+- **NEAR:** copies arrived within 5 minutes of each other
+- **FORWARDED:** "Fwd:" copies of the same email
+- **CC/BCC:** the same email in different conversations
 
 **Output:** Creates/updates "Duplicate Emails" sheet with:
-- Interactive checkboxes for selection (oldest unchecked by default)
-- Duplicate type classification
-- Storage space calculations
-- Color-coded groups for easy review
+- Checkboxes: the oldest copy in each group is unticked (kept), the others are ticked
+- Approximate size and potential savings (counting only the ticked copies)
+- Shaded groups for easy review
 
 **Use Case:** Find and remove duplicate emails to free up Gmail storage and clean up your inbox.
 
-### 🧹 Clean Up Duplicates
+### 🗑️ Trash / 🗂️ Archive Selected Duplicates
 
-**Menu:** Gmail Analyzer > 🧹 Clean Up Duplicates
+**Menu:** Gmail Analyzer > 🗑️ Trash Selected Duplicates… or 🗂️ Archive Selected Duplicates…
 
 **Prerequisites:** Run "Find Duplicate Emails" first
 
 **Steps:**
-1. Review the "Duplicate Emails" sheet
-2. Adjust checkboxes (checked = will be removed, unchecked = keep)
-3. Run this function from the menu
-4. Confirm the action
-5. Choose to DELETE (move to trash) or ARCHIVE
+1. Review the "Duplicate Emails" sheet. Ticked = remove, unticked = keep.
+2. Choose **Trash** or **Archive** from the menu
+3. Check the **Cleanup Preview** sheet, which lists exactly what will happen
+4. Confirm
 
 **Safety Features:**
-- Oldest email in each group is kept by default
-- Confirmation dialog before any action
-- Option to archive instead of delete
-- Detailed summary of actions taken
-
-**Use Case:** Bulk remove selected duplicates to reclaim storage space and organize your inbox.
+- **Trash removes single messages, never whole conversations,** so the copy you keep is never touched, even in the same conversation.
+- **Archive works on whole conversations** (Gmail can't archive single messages), so a conversation that also holds a copy you're keeping is skipped.
+- A group where every copy is ticked is skipped, so at least one copy always survives.
+- Each message is re-checked before it's trashed. If it changed since the scan, it's skipped.
+- A dry-run preview and confirmation come before anything changes.
+- Affected conversations are labelled `GmailAnalyzer/processed`, and every action is recorded in the Activity Log. Trashed mail can be restored from Gmail Trash for 30 days.
 
 **See Also:** Check `docs/DUPLICATE_DETECTION.md` for detailed guide and advanced usage.
 
@@ -496,16 +498,39 @@ findDuplicateEmails(60);
 
 ### Automated Scheduling
 
-You can set up automatic execution using Apps Script triggers:
+**Menu:** Gmail Analyzer > ⏰ Schedules > Install Schedules
 
-1. In Apps Script editor, click **Triggers** (clock icon)
-2. Click **+ Add Trigger**
-3. Choose function to run (e.g., `autoManageEmails`)
-4. Select event source: **Time-driven**
-5. Choose frequency (e.g., daily, weekly)
-6. Click **Save**
+This sets up three automatic runs (times are in the script's time zone; change them in `CONFIG`):
 
-**Example:** Run `autoManageEmails()` daily to automatically clean up your inbox.
+| Schedule | When | What it does |
+|---|---|---|
+| `scheduledAutoManage` | Nightly, ~2:00 | Runs the **enabled** Auto-Manage rules. Preview them first! |
+| `scheduledWeeklySummary` | Mondays, ~7:00 | Emails you a summary: messages and threads this week, unread count, top senders, and everything Gmail Analyzer archived or trashed |
+| `scheduledNewMailRules` | Every 15 minutes | Applies **New Mail Rules** to mail that has arrived since the last check |
+
+The schedules run without opening the sheet. Each run stops after 5 minutes to stay under Google's 6-minute limit and continues next time. Runs can't overlap.
+
+Also in the Schedules menu: **Show Schedules**, **Remove Schedules**, **Send Weekly Summary Now** and **Run New Mail Rules Now**.
+
+### 🏷️ New Mail Rules
+
+**Menu:** Gmail Analyzer > 🏷️ Set Up New Mail Rules
+
+Creates a "New Mail Rules" sheet (example rules, all disabled). Each rule is a Gmail query plus an action:
+
+| Action | Effect |
+|---|---|
+| `LABEL` | Adds the label in column C (created if needed) |
+| `STAR` | Stars the latest message |
+| `MARK_READ` | Marks the conversation read |
+| `MARK_IMPORTANT` | Marks it important |
+| `ARCHIVE` | Skips the inbox (labelled `GmailAnalyzer/processed` and logged) |
+
+Mail that's already in the target state is skipped, so rules never repeat work.
+
+### 📜 Activity Log
+
+Every archive, trash, schedule change and New Mail Rule action is appended to the **Activity Log** sheet: time, source, action, rule, subject, sender and IDs. To find everything Gmail Analyzer touched in Gmail, search `label:GmailAnalyzer-processed`, adding `in:trash` for trashed mail.
 
 ### Gmail Query Syntax Reference
 
@@ -549,8 +574,8 @@ If you have a very large inbox, you may need to:
 
 Due to security restrictions, the script cannot automatically click unsubscribe links. You must:
 1. Run "Find Unsubscribe Links" to identify subscriptions
-2. Run "Bulk Unsubscribe" to log the links and archive emails
-3. Manually visit the logged unsubscribe URLs (View > Logs)
+2. Open the links in the "Unsubscribe Link" column for senders you want to leave
+3. Run "Archive Selected Unsubscribe Emails" to clear the old emails out of your inbox
 
 Alternatively, you can use Gmail's built-in "Unsubscribe" button that appears on some emails.
 
