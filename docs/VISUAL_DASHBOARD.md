@@ -520,7 +520,7 @@ from:@company.com -from:noreply -from:automated
 
 **Solutions:**
 - Reduce days analyzed (90 → 30)
-- Reduce MAX_THREADS (500 → 200)
+- Reduce DAYS_TO_ANALYZE (large scans also continue in the background automatically)
 - Run during off-peak times
 - Close other browser tabs
 

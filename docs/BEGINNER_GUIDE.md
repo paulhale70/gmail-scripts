@@ -279,7 +279,7 @@ At the top of your sheet, you should now see a new menu called **"Gmail Analyzer
    - Find the line: `DAYS_TO_ANALYZE: 180`
    - Change `180` to `30` or `60`
    - Save and try again
-3. Or reduce `MAX_THREADS` from `500` to `200`
+3. Or just wait: large scans continue in the background and email you when done
 
 ### No Emails Found
 

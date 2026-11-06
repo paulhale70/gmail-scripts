@@ -41,7 +41,7 @@ The Attachment Manager helps you:
 **Menu:** Gmail Analyzer > 📎 Analyze Attachments
 
 1. Click the menu option
-2. Wait for analysis (30-90 seconds for 500 emails)
+2. Wait for analysis (reuses the last Refresh All Data scan if it's recent)
 3. Review "Attachment Analysis" sheet
 
 **What you'll see:**
@@ -383,7 +383,7 @@ function generateAttachmentReport(daysBack = 90) {
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
 
   const query = `has:attachment after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const threads = searchAllThreads(query, Date.now() + 4 * 60 * 1000).threads; // every match, up to ~4 min
 
   let totalSize = 0;
   let totalCount = 0;
@@ -531,7 +531,7 @@ function generateAttachmentReport(daysBack = 90) {
 **Problem:** "Exceeded maximum execution time"
 
 **Solutions:**
-- Reduce `MAX_THREADS` (e.g., to 200)
+- Reduce `DAYS_TO_ANALYZE` (large scans also continue in the background automatically)
 - Analyze fewer days (e.g., 30 instead of 90)
 - Process in batches
 - Backup fewer files at once

@@ -76,7 +76,7 @@ Thread 3: Same email where you were BCC'd
 **Menu:** Gmail Analyzer > 🔄 Find Duplicate Emails
 
 1. Click the menu option
-2. Wait for analysis (30-60 seconds for 500 emails)
+2. Wait for analysis (reuses the last Refresh All Data scan if it's recent)
 3. Review "Duplicate Emails" sheet
 
 **What happens:**
@@ -434,7 +434,7 @@ SUMMARY: 156 duplicates found in 52 groups | Potential savings: 12.4 MB | Oldest
 - Large inbox
 
 **Solutions:**
-- Reduce `MAX_THREADS` (e.g., to 200)
+- Reduce `DAYS_TO_ANALYZE` (large scans also continue in the background automatically)
 - Analyze shorter time periods
 - Run multiple times for different periods
 
@@ -464,7 +464,7 @@ SUMMARY: 156 duplicates found in 52 groups | Potential savings: 12.4 MB | Oldest
 ### Memory Usage
 
 Large inboxes may hit memory limits:
-- Reduce `MAX_THREADS`
+- Reduce `DAYS_TO_ANALYZE`
 - Process in smaller batches
 - Analyze specific senders/labels
 

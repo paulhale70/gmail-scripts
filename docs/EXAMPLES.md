@@ -889,7 +889,7 @@ function weeklyTeamDashboard() {
 ```javascript
 // Reduce scope
 const CONFIG = {
-  MAX_THREADS: 200,      // Lower from 500
+  DAYS_TO_ANALYZE: 90,   // Scan a shorter period
   DAYS_TO_ANALYZE: 30,   // Lower from 180
   BATCH_SIZE: 50,        // Lower from 100
 };

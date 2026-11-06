@@ -218,8 +218,8 @@ Good functions to schedule:
 → Check View → Logs for errors
 → Reauthorize: Run testAnalyzer again
 
-### "Only processed 500 emails"
-→ This is the safety limit (MAX_THREADS)
+### "Report says PARTIAL"
+→ Your mailbox is still being scanned in the background. Reports update and you get an email when it finishes (check ⏳ Refresh Status)
 → Run multiple times or increase in CONFIG
 
 ### "Authorization required again"
@@ -228,7 +228,7 @@ Good functions to schedule:
 
 ### "Script timeout"
 → Analyzing too much data
-→ Reduce DAYS_TO_ANALYZE or MAX_THREADS
+→ Reduce DAYS_TO_ANALYZE
 
 ## Next Steps
 

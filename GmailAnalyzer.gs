@@ -15,7 +15,10 @@
 
 // Configuration
 const CONFIG = {
-  MAX_THREADS: 500,           // Maximum threads to process per run
+  SCAN_PAGE_SIZE: 100,        // Conversations read per Gmail request during a scan
+  SCAN_MAX_AGE_HOURS: 6,      // Reports reuse a finished scan this recent instead of re-reading Gmail
+  INTERACTIVE_SCAN_MS: 3.5 * 60 * 1000, // Scan time when you click a menu item (leaves time to build the report)
+  TRIGGER_SCAN_MS: 4.5 * 60 * 1000,     // Scan time per background continuation run
   DAYS_TO_ANALYZE: 180,       // Default days to analyze (6 months)
   BATCH_SIZE: 100,            // Batch size for processing
   REPORT_FOLDER: 'Gmail Reports', // Folder name for reports
@@ -46,6 +49,7 @@ function onOpen() {
   const ui = SpreadsheetApp.getUi();
   ui.createMenu('Gmail Analyzer')
     .addItem('🔄 Refresh All Data', 'refreshAllAnalyses')
+    .addItem('⏳ Refresh Status', 'showScanStatus')
     .addSeparator()
     .addItem('📊 Analyze Email Patterns', 'analyzeEmailPatterns')
     .addItem('📧 Export to CSV', 'exportEmailsToCSV')
@@ -83,24 +87,25 @@ function onOpen() {
 }
 
 /**
- * Refresh all analysis sheets with latest Gmail data
- * Re-runs all major analyses to update all sheets with current information
+ * Refresh all analysis sheets with latest Gmail data.
+ * Scans the whole period once and builds every report from that one scan. Large mailboxes
+ * can't be read inside Google's 6-minute limit, so the scan continues in the background and
+ * the reports update (and you get an email) when it finishes.
  */
 function refreshAllAnalyses(daysBack = CONFIG.DAYS_TO_ANALYZE) {
   const ui = SpreadsheetApp.getUi();
 
-  // Confirm with user
   const response = ui.alert(
     'Refresh All Data',
-    `This will update all analysis sheets with data from the last ${daysBack} days.\n\n` +
-    'The following will be refreshed:\n' +
+    `This reads every email from the last ${daysBack} days and rebuilds:\n\n` +
     '• Email Pattern Analysis\n' +
     '• Visual Dashboard\n' +
     '• Duplicate Emails\n' +
-    '• Attachments Analysis\n' +
-    '• Inbox Report\n' +
+    '• Attachment Analysis\n' +
+    '• Inbox Statistics\n' +
     '• Unsubscribe Links\n\n' +
-    'This may take 2-5 minutes. Continue?',
+    'Small mailboxes finish in a few minutes. Large ones keep going in the background; ' +
+    'the reports update and you get an email when it\'s done.\n\nContinue?',
     ui.ButtonSet.YES_NO
   );
 
@@ -109,77 +114,668 @@ function refreshAllAnalyses(daysBack = CONFIG.DAYS_TO_ANALYZE) {
     return;
   }
 
-  const startTime = new Date();
-  let completedCount = 0;
-  const totalTasks = 6;
-
-  try {
-    // 1. Analyze Email Patterns
-    notify('Analyzing email patterns...', 'Refreshing (1/6)', -1);
-    analyzeEmailPatterns(daysBack);
-    completedCount++;
-
-    // 2. Create Visual Dashboard
-    notify('Creating visual dashboard...', 'Refreshing (2/6)', -1);
-    createVisualDashboard(daysBack);
-    completedCount++;
-
-    // 3. Find Duplicate Emails
-    notify('Finding duplicate emails...', 'Refreshing (3/6)', -1);
-    findDuplicateEmails(daysBack);
-    completedCount++;
-
-    // 4. Analyze Attachments
-    notify('Analyzing attachments...', 'Refreshing (4/6)', -1);
-    analyzeAttachments(daysBack);
-    completedCount++;
-
-    // 5. Generate Inbox Report
-    notify('Generating inbox report...', 'Refreshing (5/6)', -1);
-    generateInboxReport(daysBack);
-    completedCount++;
-
-    // 6. Find Unsubscribe Links
-    notify('Finding unsubscribe links...', 'Refreshing (6/6)', -1);
-    findUnsubscribeEmails(daysBack);
-    completedCount++;
-
-    // Calculate duration
-    const endTime = new Date();
-    const durationSeconds = Math.round((endTime - startTime) / 1000);
-    const durationText = durationSeconds >= 60
-      ? `${Math.floor(durationSeconds / 60)}m ${durationSeconds % 60}s`
-      : `${durationSeconds}s`;
-
-    // Success message
-    ui.alert(
-      'Refresh Complete! ✅',
-      `All ${completedCount} analyses have been updated with the latest data.\n\n` +
-      `Time period: Last ${daysBack} days\n` +
-      `Duration: ${durationText}\n\n` +
-      'All sheets now contain the most current information from your Gmail account.',
-      ui.ButtonSet.OK
-    );
-
-    notify(
-      `${completedCount} sheets refreshed in ${durationText}`,
-      'Complete ✅',
-      5
-    );
-
-  } catch (error) {
-    // Error handling
-    ui.alert(
-      'Refresh Error',
-      `An error occurred during refresh after completing ${completedCount}/${totalTasks} tasks:\n\n` +
-      error.toString() + '\n\n' +
-      'Some sheets may have been updated. Please check individual sheets.',
-      ui.ButtonSet.OK
-    );
-
-    Logger.log(`Refresh error: ${error}`);
-    notify('Refresh failed - see error dialog', 'Error', 5);
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    ui.alert('Another Gmail Analyzer run is in progress. Try again in a few minutes.');
+    return;
   }
+
+  let state;
+  try {
+    deleteTriggersFor('continueScan');
+    state = startScan(daysBack, { buildReports: true });
+    notify('Reading your mail…', 'Refreshing', -1);
+    state = runScan(state, Date.now() + CONFIG.INTERACTIVE_SCAN_MS);
+
+    if (state.phase === 'DONE') {
+      notify('Building reports…', 'Refreshing', -1);
+      const ds = readDataset(state, daysBack);
+      buildAllReports(ds);
+      state.reportsBuilt = true;
+      saveScanState(state);
+
+      const seconds = Math.round((Date.now() - state.startedAt) / 1000);
+      ui.alert('Refresh Complete ✅',
+        `All 6 reports are up to date.\n\n${periodLabel(ds.meta)}\n\nTook ${formatDuration(seconds)}.`,
+        ui.ButtonSet.OK);
+      notify('All reports refreshed', 'Complete ✅', 5);
+      return;
+    }
+
+    state.emailWhenDone = true;
+    saveScanState(state);
+    scheduleScanContinuation();
+  } catch (error) {
+    Logger.log(`Refresh error: ${error}`);
+    ui.alert('Refresh Error', `${error}\n\nRun "Refresh All Data" again to restart.`, ui.ButtonSet.OK);
+    return;
+  } finally {
+    lock.releaseLock();
+  }
+
+  ui.alert('Refresh Continuing in the Background',
+    `Read ${state.threadsScanned.toLocaleString()} conversations (${state.messages.toLocaleString()} messages) so far.\n\n` +
+    'Your mailbox is too big to read inside Google\'s 6-minute limit, so the scan carries on in the ' +
+    'background. All 6 reports will update automatically and you\'ll get an email when it\'s finished.\n\n' +
+    'Check progress any time: Gmail Analyzer > Refresh Status.',
+    ui.ButtonSet.OK);
+}
+
+/**
+ * Build the six main reports from one dataset.
+ */
+function buildAllReports(ds) {
+  buildEmailPatterns(ds);
+  buildDashboard(ds);
+  buildDuplicates(ds);
+  buildAttachments(ds);
+  buildInboxReport(ds);
+  buildUnsubscribe(ds);
+}
+
+function formatDuration(seconds) {
+  return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${seconds}s`;
+}
+
+/**
+ * Row 1 of a report: what period and how much mail it covers.
+ */
+function writeInfoRow(sheet, text, color, width) {
+  sheet.getRange(1, 1, 1, width).merge()
+    .setValue(text)
+    .setBackground(color)
+    .setFontColor('white')
+    .setFontWeight('bold');
+}
+
+function writeHeaderRow(sheet, row, headers, color) {
+  sheet.getRange(row, 1, 1, headers.length).setValues([headers])
+    .setFontWeight('bold')
+    .setBackground(color)
+    .setFontColor('white');
+}
+
+// ==================== EMAIL PATTERN ANALYSIS ====================
+
+/**
+ * Analyze email patterns: senders, frequency, and time of day
+ */
+function analyzeEmailPatterns(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+  return buildEmailPatterns(getDataset(daysBack));
+}
+
+function buildEmailPatterns(ds) {
+  const sheet = getOrCreateSheet('Email Pattern Analysis');
+  sheet.clear();
+
+  const headers = ['Sender Email', 'Sender Name', 'Email Count', 'First Email', 'Last Email',
+    'Avg per Week', 'Most Active Hour', 'Most Active Day'];
+  writeInfoRow(sheet, periodLabel(ds.meta), '#4285f4', headers.length);
+  writeHeaderRow(sheet, 2, headers, '#4285f4');
+
+  const data = computeSenderPatterns(ds.messages);
+  if (data.length > 0) {
+    sheet.getRange(3, 1, data.length, data[0].length).setValues(data.map(r => r.map(safeCell)));
+    sheet.autoResizeColumns(1, data[0].length);
+  }
+  sheet.setFrozenRows(2);
+
+  notify(`Analyzed ${data.length} unique senders`, 'Analysis Complete', 5);
+  return data;
+}
+
+/**
+ * Per-sender statistics, busiest sender first. Pure function, so it can be tested.
+ */
+function computeSenderPatterns(messages) {
+  const stats = {};
+  messages.forEach(r => {
+    const email = r[MSG.FROM];
+    const date = r[MSG.DATE];
+    const s = stats[email] || (stats[email] = { name: r[MSG.NAME], count: 0, first: date, last: date, hours: {}, days: {} });
+    s.count++;
+    if (date < s.first) s.first = date;
+    if (date > s.last) s.last = date;
+    const hour = date.getHours();
+    const day = getDayName(date.getDay());
+    s.hours[hour] = (s.hours[hour] || 0) + 1;
+    s.days[day] = (s.days[day] || 0) + 1;
+  });
+
+  const busiest = counts => Object.keys(counts).reduce((a, b) => (counts[a] >= counts[b] ? a : b));
+
+  return Object.keys(stats).map(email => {
+    const s = stats[email];
+    const weeks = Math.max(1, (s.last - s.first) / (1000 * 60 * 60 * 24) / 7);
+    return [email, s.name, s.count, s.first, s.last, Number((s.count / weeks).toFixed(2)),
+      `${busiest(s.hours)}:00`, busiest(s.days)];
+  }).sort((a, b) => b[2] - a[2]);
+}
+
+// ==================== UNSUBSCRIBE LINKS ====================
+
+const UNSUB_SHEET = 'Unsubscribe Links';
+
+/**
+ * Find all emails with unsubscribe links
+ */
+function findUnsubscribeEmails(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+  return buildUnsubscribe(getDataset(daysBack));
+}
+
+function buildUnsubscribe(ds) {
+  const sheet = getOrCreateSheet(UNSUB_SHEET);
+  sheet.clear();
+
+  const headers = ['Select', 'Sender Email', 'Sender Name', 'Subject', 'Date', 'Unsubscribe Link', 'Thread ID'];
+
+  // One row per conversation (the link comes from its newest message)
+  const data = ds.messages
+    .filter(r => r[MSG.UNSUB])
+    .map(r => [false, r[MSG.FROM], r[MSG.NAME], r[MSG.SUBJECT], r[MSG.DATE], r[MSG.UNSUB], r[MSG.THREAD]])
+    .sort((a, b) => String(a[1]).localeCompare(String(b[1])));
+
+  const senders = new Set(data.map(r => r[1])).size;
+  writeInfoRow(sheet, `${data.length} emails from ${senders} senders have unsubscribe links | ${periodLabel(ds.meta)}`,
+    '#ea4335', headers.length);
+  writeHeaderRow(sheet, 2, headers, '#ea4335');
+
+  if (data.length > 0) {
+    sheet.getRange(3, 1, data.length, data[0].length).setValues(data.map(r => r.map(safeCell)));
+    sheet.getRange(3, 1, data.length, 1).insertCheckboxes();
+    sheet.autoResizeColumns(1, data[0].length);
+  }
+  sheet.setFrozenRows(2);
+
+  notify(`Found ${data.length} emails with unsubscribe links`, 'Search Complete', 5);
+  return data;
+}
+
+// ==================== CSV EXPORT ====================
+
+/**
+ * Export email data to CSV format
+ */
+function exportEmailsToCSV(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+  return buildExport(getDataset(daysBack));
+}
+
+function buildExport(ds) {
+  const sheet = getOrCreateSheet('Email Export');
+  sheet.clear();
+
+  // No info row here: this sheet is meant to be downloaded as a clean CSV.
+  const headers = ['Date', 'Time', 'From Email', 'From Name', 'To', 'Subject', 'Labels',
+    'Is Read', 'Has Attachments', 'Thread ID', 'Message ID'];
+  writeHeaderRow(sheet, 1, headers, '#34a853');
+  sheet.getRange(1, 1).setNote(periodLabel(ds.meta));
+
+  const tz = Session.getScriptTimeZone();
+  const data = ds.messages
+    .slice()
+    .sort((a, b) => b[MSG.DATE] - a[MSG.DATE])
+    .map(r => [
+      Utilities.formatDate(r[MSG.DATE], tz, 'yyyy-MM-dd'),
+      Utilities.formatDate(r[MSG.DATE], tz, 'HH:mm:ss'),
+      r[MSG.FROM], r[MSG.NAME], r[MSG.TO], r[MSG.SUBJECT], r[MSG.THREAD_LABELS],
+      r[MSG.UNREAD] !== true, Number(r[MSG.ATT_COUNT]) > 0, r[MSG.THREAD], r[MSG.ID]
+    ]);
+
+  if (data.length > 0) {
+    sheet.getRange(2, 1, data.length, data[0].length).setValues(data.map(r => r.map(safeCell)));
+    sheet.autoResizeColumns(1, data[0].length);
+  }
+
+  notify(
+    `Exported ${data.length} emails (${periodLabel(ds.meta)}). Download as CSV: File > Download > CSV`,
+    'Export Complete',
+    10
+  );
+  return data;
+}
+
+// ==================== DUPLICATE EMAILS (report) ====================
+
+/**
+ * Find duplicate emails.
+ *
+ * A duplicate is a message with the same sender, the same subject (ignoring Re:/Fwd:)
+ * and the same body text as another message, arriving within CONFIG.DUPLICATE_TIME_WINDOW
+ * seconds of it. Each message belongs to at most one group. In each group the oldest copy
+ * is unticked (kept) and the rest are ticked.
+ */
+function findDuplicateEmails(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+  return buildDuplicates(getDataset(daysBack));
+}
+
+function buildDuplicates(ds) {
+  const sheet = getOrCreateSheet(DUPLICATES_SHEET);
+  sheet.clear();
+
+  const headers = ['Select', 'Type', 'Subject', 'From Email', 'From Name', 'Date', 'Approx Size',
+    'Copies in Group', 'Thread ID', 'Message ID', 'Group ID'];
+
+  const records = ds.messages.map(r => ({
+    subject: r[MSG.SUBJECT],
+    from: r[MSG.FROM],
+    name: r[MSG.NAME],
+    date: r[MSG.DATE],
+    size: Number(r[MSG.BODY_SIZE]) || 0,
+    bodyDigest: r[MSG.BODY_DIGEST],
+    threadId: r[MSG.THREAD],
+    messageId: r[MSG.ID]
+  }));
+
+  const groups = groupDuplicates(records, CONFIG.DUPLICATE_TIME_WINDOW);
+
+  const data = [];
+  let potentialSavings = 0;
+  groups.forEach(group => {
+    group.messages.forEach((msg, index) => {
+      const isKeep = index === 0; // oldest copy is kept by default
+      if (!isKeep) potentialSavings += msg.size;
+      data.push([!isKeep, group.type, msg.subject, msg.from, msg.name, msg.date, formatBytes(msg.size),
+        group.messages.length, msg.threadId, msg.messageId, group.groupId]);
+    });
+  });
+
+  const extraCopies = data.length - groups.length;
+  writeInfoRow(sheet,
+    `SUMMARY: ${groups.length} groups, ${extraCopies} extra copies ticked | Potential savings: ${formatBytes(potentialSavings)} | ` +
+    `Oldest copy in each group is unticked (kept) | ${periodLabel(ds.meta)}`,
+    '#9c27b0', 6);
+  writeHeaderRow(sheet, 2, headers, '#9c27b0');
+
+  if (data.length > 0) {
+    const range = sheet.getRange(DUP_FIRST_DATA_ROW, 1, data.length, data[0].length);
+    range.setValues(data.map(r => r.map(safeCell)));
+    sheet.getRange(DUP_FIRST_DATA_ROW, 1, data.length, 1).insertCheckboxes();
+
+    // Shade alternate groups in one call instead of one call per row
+    range.setBackgrounds(data.map(row => {
+      const color = row[DUP_COL.GROUP_ID] % 2 === 0 ? '#f3f3f3' : '#ffffff';
+      return row.map(() => color);
+    }));
+    sheet.autoResizeColumns(1, data[0].length);
+  }
+  sheet.setFrozenRows(2);
+
+  notify(
+    `Found ${groups.length} duplicate groups (${extraCopies} extra copies). Potential space savings: ${formatBytes(potentialSavings)}`,
+    'Duplicate Detection Complete',
+    10
+  );
+  return groups;
+}
+
+// ==================== ATTACHMENTS (reports) ====================
+
+/**
+ * Analyze all attachments
+ */
+function analyzeAttachments(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+  return buildAttachments(getDataset(daysBack));
+}
+
+function buildAttachments(ds) {
+  const sheet = getOrCreateSheet('Attachment Analysis');
+  sheet.clear();
+
+  const headers = ['Select', 'Filename', 'Type', 'Size', 'Sender Email', 'Sender Name',
+    'Subject', 'Date', 'Thread ID', 'Message ID', 'Hash'];
+
+  const minBytes = CONFIG.MIN_ATTACHMENT_SIZE * 1024 * 1024;
+  const rows = ds.attachments
+    .filter(a => Number(a[ATT.SIZE]) >= minBytes)
+    .sort((a, b) => b[ATT.SIZE] - a[ATT.SIZE]);
+
+  let totalSize = 0;
+  const fileTypes = new Set();
+  const data = rows.map(a => {
+    const size = Number(a[ATT.SIZE]);
+    totalSize += size;
+    const ext = getFileExtension(a[ATT.FILENAME]);
+    fileTypes.add(ext);
+    return [false, a[ATT.FILENAME], ext, formatBytes(size), a[ATT.FROM], a[ATT.NAME], a[ATT.SUBJECT],
+      a[ATT.DATE], a[ATT.THREAD], a[ATT.MSG_ID], a[ATT.HASH]];
+  });
+
+  writeInfoRow(sheet,
+    `SUMMARY: ${data.length} attachments | Total size: ${formatBytes(totalSize)} | Types: ${fileTypes.size} | ${periodLabel(ds.meta)}`,
+    '#ff6f00', 6);
+  writeHeaderRow(sheet, 2, headers, '#ff6f00');
+
+  if (data.length > 0) {
+    sheet.getRange(3, 1, data.length, data[0].length).setValues(data.map(r => r.map(safeCell)));
+    sheet.getRange(3, 1, data.length, 1).insertCheckboxes();
+    sheet.autoResizeColumns(1, data[0].length);
+  }
+  sheet.setFrozenRows(2);
+
+  notify(`Found ${data.length} attachments totaling ${formatBytes(totalSize)}`, 'Attachment Analysis Complete', 5);
+  return data;
+}
+
+/**
+ * Find duplicate attachments (same filename, size and type)
+ */
+function findDuplicateAttachments(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+  return buildDuplicateAttachments(getDataset(daysBack));
+}
+
+function buildDuplicateAttachments(ds) {
+  const sheet = getOrCreateSheet('Duplicate Attachments');
+  sheet.clear();
+
+  const headers = ['Select', 'Filename', 'Type', 'Size', 'Count', 'Total Size',
+    'Senders', 'First Date', 'Last Date', 'Hash'];
+
+  const index = {};
+  ds.attachments.forEach(a => {
+    const hash = a[ATT.HASH];
+    const entry = index[hash] || (index[hash] = {
+      filename: a[ATT.FILENAME], size: Number(a[ATT.SIZE]), count: 0, senders: new Set(), dates: []
+    });
+    entry.count++;
+    entry.senders.add(a[ATT.FROM]);
+    entry.dates.push(a[ATT.DATE]);
+  });
+
+  let totalWaste = 0;
+  const data = [];
+  Object.keys(index).forEach(hash => {
+    const e = index[hash];
+    if (e.count < 2) return;
+    totalWaste += e.size * (e.count - 1);
+    e.dates.sort((a, b) => a - b);
+    data.push([false, e.filename, getFileExtension(e.filename), formatBytes(e.size), e.count,
+      formatBytes(e.size * e.count), Array.from(e.senders).join(', '), e.dates[0], e.dates[e.dates.length - 1], hash]);
+  });
+  data.sort((a, b) => parseSizeToBytes(b[5]) - parseSizeToBytes(a[5]));
+
+  writeInfoRow(sheet,
+    `SUMMARY: ${data.length} duplicate attachments | Wasted space: ${formatBytes(totalWaste)} | ${periodLabel(ds.meta)}`,
+    '#e91e63', 6);
+  writeHeaderRow(sheet, 2, headers, '#e91e63');
+
+  if (data.length > 0) {
+    sheet.getRange(3, 1, data.length, data[0].length).setValues(data.map(r => r.map(safeCell)));
+    sheet.getRange(3, 1, data.length, 1).insertCheckboxes();
+    sheet.autoResizeColumns(1, data[0].length);
+  }
+  sheet.setFrozenRows(2);
+
+  notify(`Found ${data.length} duplicate attachments wasting ${formatBytes(totalWaste)}`, 'Duplicate Detection Complete', 5);
+  return data;
+}
+
+// ==================== MAILBOX SUMMARY (shared by dashboard and inbox report) ====================
+
+/**
+ * Totals and distributions for a dataset. Pure function, so it can be tested.
+ * Thread-level numbers count each conversation once.
+ */
+function summarizeMailbox(messages) {
+  const threads = {};
+  const senderCounts = {};
+  const domainCounts = {};
+  const hourCounts = Array(24).fill(0);
+  const dayCounts = {};
+  ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].forEach(d => { dayCounts[d] = 0; });
+  let messagesWithAttachments = 0;
+  let attachmentBytes = 0;
+
+  messages.forEach(r => {
+    const id = r[MSG.THREAD];
+    const t = threads[id] || (threads[id] = { unread: r[MSG.THREAD_UNREAD] === true, labels: r[MSG.THREAD_LABELS], attachments: false });
+
+    const email = r[MSG.FROM];
+    const domain = String(email).split('@')[1] || 'unknown';
+    senderCounts[email] = (senderCounts[email] || 0) + 1;
+    domainCounts[domain] = (domainCounts[domain] || 0) + 1;
+
+    const date = r[MSG.DATE];
+    hourCounts[date.getHours()]++;
+    dayCounts[getDayName(date.getDay())]++;
+
+    if (Number(r[MSG.ATT_COUNT]) > 0) {
+      messagesWithAttachments++;
+      t.attachments = true;
+    }
+    attachmentBytes += Number(r[MSG.ATT_BYTES]) || 0;
+  });
+
+  const threadList = Object.keys(threads).map(k => threads[k]);
+  const labelCounts = {};
+  threadList.forEach(t => {
+    String(t.labels || '').split(', ').filter(Boolean).forEach(l => { labelCounts[l] = (labelCounts[l] || 0) + 1; });
+  });
+
+  const top = (counts, n) => Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, n);
+  const threadCount = threadList.length;
+  const unreadThreads = threadList.filter(t => t.unread).length;
+
+  return {
+    threadCount: threadCount,
+    messageCount: messages.length,
+    unreadThreads: unreadThreads,
+    readThreads: threadCount - unreadThreads,
+    threadsWithAttachments: threadList.filter(t => t.attachments).length,
+    messagesWithAttachments: messagesWithAttachments,
+    attachmentBytes: attachmentBytes,
+    avgMessagesPerThread: safeDivide(messages.length, threadCount),
+    unreadPercent: safeDivide(unreadThreads, threadCount) * 100,
+    uniqueSenders: Object.keys(senderCounts).length,
+    uniqueDomains: Object.keys(domainCounts).length,
+    topSenders: top(senderCounts, 10),
+    topDomains: top(domainCounts, 10),
+    topLabels: top(labelCounts, 10),
+    hourCounts: hourCounts,
+    dayCounts: dayCounts
+  };
+}
+
+// ==================== VISUAL DASHBOARD ====================
+
+/**
+ * Create visual dashboard with charts
+ */
+function createVisualDashboard(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+  return buildDashboard(getDataset(daysBack));
+}
+
+function buildDashboard(ds) {
+  const sheet = getOrCreateSheet('Visual Dashboard');
+  sheet.clear();
+  // clear() leaves charts behind, so remove them or they pile up on every refresh
+  sheet.getCharts().forEach(chart => sheet.removeChart(chart));
+
+  sheet.getRange('A1').setValue('VISUAL DASHBOARD')
+    .setFontSize(18)
+    .setFontWeight('bold')
+    .setFontColor('#1a73e8');
+  sheet.getRange('A2').setValue(`${periodLabel(ds.meta)} · generated ${new Date()}`)
+    .setFontStyle('italic')
+    .setFontColor('#5f6368');
+
+  const s = summarizeMailbox(ds.messages);
+  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  let row = 4;
+
+  const sectionTitle = (title) => {
+    sheet.getRange(row, 1).setValue(title).setFontSize(14).setFontWeight('bold').setFontColor('#1a73e8');
+    row++;
+  };
+  const tableHeader = (a, b) => {
+    sheet.getRange(row, 1, 1, 2).setValues([[a, b]]).setFontWeight('bold').setBackground('#e8f0fe');
+    row++;
+  };
+
+  // === CHART 1: Top 10 Senders (Pie Chart) ===
+  sectionTitle('Top 10 Senders');
+  tableHeader('Sender', 'Count');
+  if (s.topSenders.length > 0) {
+    sheet.getRange(row, 1, s.topSenders.length, 2).setValues(s.topSenders.map(r => r.map(safeCell)));
+    sheet.insertChart(sheet.newChart()
+      .setChartType(Charts.ChartType.PIE)
+      .addRange(sheet.getRange(row - 1, 1, s.topSenders.length + 1, 2))
+      .setPosition(row - 1, 4, 0, 0)
+      .setOption('title', 'Top 10 Email Senders')
+      .setOption('width', 500)
+      .setOption('height', 300)
+      .setOption('is3D', true)
+      .setOption('legend', { position: 'right' })
+      .build());
+    row += s.topSenders.length + 2;
+  } else {
+    row += 2;
+  }
+
+  // === CHART 2: Email Distribution by Hour (Column Chart) ===
+  sectionTitle('Emails by Hour of Day');
+  tableHeader('Hour', 'Emails');
+  const hourData = s.hourCounts.map((count, hour) => [`${hour}:00`, count]);
+  sheet.getRange(row, 1, hourData.length, 2).setValues(hourData);
+  sheet.insertChart(sheet.newChart()
+    .setChartType(Charts.ChartType.COLUMN)
+    .addRange(sheet.getRange(row - 1, 1, hourData.length + 1, 2))
+    .setPosition(row - 1, 4, 0, 0)
+    .setOption('title', 'Email Distribution by Hour')
+    .setOption('width', 600)
+    .setOption('height', 300)
+    .setOption('legend', { position: 'none' })
+    .setOption('hAxis', { title: 'Hour of Day' })
+    .setOption('vAxis', { title: 'Number of Emails' })
+    .setOption('colors', ['#1a73e8'])
+    .build());
+  row += hourData.length + 2;
+
+  // === CHART 3: Email Distribution by Day (Bar Chart) ===
+  sectionTitle('Emails by Day of Week');
+  tableHeader('Day', 'Emails');
+  const dayData = days.map(day => [day, s.dayCounts[day]]);
+  sheet.getRange(row, 1, dayData.length, 2).setValues(dayData);
+  sheet.insertChart(sheet.newChart()
+    .setChartType(Charts.ChartType.BAR)
+    .addRange(sheet.getRange(row - 1, 1, dayData.length + 1, 2))
+    .setPosition(row - 1, 4, 0, 0)
+    .setOption('title', 'Email Distribution by Day of Week')
+    .setOption('width', 500)
+    .setOption('height', 300)
+    .setOption('legend', { position: 'none' })
+    .setOption('hAxis', { title: 'Number of Emails' })
+    .setOption('colors', ['#34a853'])
+    .build());
+  row += dayData.length + 2;
+
+  // === CHART 4: Top Domains (Bar Chart) ===
+  sectionTitle('Top 10 Sender Domains');
+  tableHeader('Domain', 'Emails');
+  if (s.topDomains.length > 0) {
+    sheet.getRange(row, 1, s.topDomains.length, 2).setValues(s.topDomains.map(r => r.map(safeCell)));
+    sheet.insertChart(sheet.newChart()
+      .setChartType(Charts.ChartType.BAR)
+      .addRange(sheet.getRange(row - 1, 1, s.topDomains.length + 1, 2))
+      .setPosition(row - 1, 4, 0, 0)
+      .setOption('title', 'Top 10 Sender Domains')
+      .setOption('width', 500)
+      .setOption('height', 350)
+      .setOption('legend', { position: 'none' })
+      .setOption('hAxis', { title: 'Number of Emails' })
+      .setOption('colors', ['#fbbc04'])
+      .build());
+  }
+
+  // === Summary Stats (Card-style) ===
+  const summaryRow = 4;
+  const summaryCol = 10;
+  sheet.getRange(summaryRow, summaryCol).setValue('SUMMARY STATISTICS')
+    .setFontSize(12)
+    .setFontWeight('bold')
+    .setBackground('#1a73e8')
+    .setFontColor('white');
+
+  const summaryData = [
+    ['Total Threads', s.threadCount],
+    ['Total Messages', s.messageCount],
+    ['Unread Threads', s.unreadThreads],
+    ['Read Threads', s.readThreads],
+    ['Threads with Attachments', s.threadsWithAttachments],
+    ['Attachment Size', formatBytes(s.attachmentBytes)],
+    ['Avg Msgs/Thread', s.avgMessagesPerThread.toFixed(2)],
+    ['Unique Senders', s.uniqueSenders],
+    ['Unique Domains', s.uniqueDomains]
+  ];
+  sheet.getRange(summaryRow + 1, summaryCol, summaryData.length, 2)
+    .setValues(summaryData)
+    .setBorder(true, true, true, true, true, true);
+  sheet.getRange(summaryRow + 1, summaryCol, summaryData.length, 1)
+    .setFontWeight('bold')
+    .setBackground('#f1f3f4');
+
+  sheet.autoResizeColumns(1, 2);
+  sheet.autoResizeColumns(summaryCol, 2);
+
+  notify('Visual dashboard created with 4 charts and summary statistics!', 'Dashboard Complete', 5);
+}
+
+// ==================== INBOX STATISTICS REPORT ====================
+
+/**
+ * Generate comprehensive inbox statistics report
+ */
+function generateInboxReport(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+  return buildInboxReport(getDataset(daysBack));
+}
+
+function buildInboxReport(ds) {
+  const sheet = getOrCreateSheet('Inbox Statistics');
+  sheet.clear();
+
+  sheet.getRange('A1').setValue('GMAIL INBOX STATISTICS REPORT').setFontSize(16).setFontWeight('bold');
+  sheet.getRange('A2').setValue(`${periodLabel(ds.meta)} · generated ${new Date()}`).setFontStyle('italic');
+
+  const s = summarizeMailbox(ds.messages);
+  let row = 4;
+
+  const section = (title, headerA, headerB, color, rows) => {
+    sheet.getRange(row, 1).setValue(title).setFontWeight('bold').setFontSize(14);
+    row++;
+    sheet.getRange(row, 1, 1, 2).setValues([[headerA, headerB]])
+      .setFontWeight('bold').setBackground(color).setFontColor('white');
+    row++;
+    if (rows.length > 0) {
+      sheet.getRange(row, 1, rows.length, 2).setValues(rows.map(r => r.map(safeCell)));
+      row += rows.length;
+    }
+    row += 2;
+  };
+
+  sheet.getRange(row, 1).setValue('SUMMARY STATISTICS').setFontWeight('bold').setFontSize(14);
+  row += 2;
+  const summaryData = [
+    ['Total Threads', s.threadCount],
+    ['Total Messages', s.messageCount],
+    ['Unread Threads', s.unreadThreads],
+    ['Read Threads', s.readThreads],
+    ['Threads with Attachments', s.threadsWithAttachments],
+    ['Average Messages per Thread', s.avgMessagesPerThread.toFixed(2)],
+    ['Unread Percentage', `${s.unreadPercent.toFixed(1)}%`]
+  ];
+  sheet.getRange(row, 1, summaryData.length, 2).setValues(summaryData);
+  sheet.getRange(row, 1, summaryData.length, 1).setFontWeight('bold');
+  row += summaryData.length + 2;
+
+  section('TOP 10 SENDER DOMAINS', 'Domain', 'Count', '#4285f4', s.topDomains);
+  section('EMAIL DISTRIBUTION BY HOUR', 'Hour', 'Count', '#34a853', s.hourCounts.map((c, h) => [`${h}:00`, c]));
+  section('EMAIL DISTRIBUTION BY DAY', 'Day', 'Count', '#ea4335',
+    ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map(d => [d, s.dayCounts[d]]));
+  if (s.topLabels.length > 0) {
+    section('TOP 10 LABELS', 'Label', 'Thread Count', '#fbbc04', s.topLabels);
+  }
+
+  sheet.autoResizeColumns(1, 2);
+  notify('Inbox statistics report generated successfully!', 'Report Complete', 5);
 }
 
 /**
@@ -214,191 +810,7 @@ function refreshAllAnalysesCustom() {
   refreshAllAnalyses(daysBack);
 }
 
-// ==================== EMAIL PATTERN ANALYSIS ====================
-
-/**
- * Analyze email patterns: senders, frequency, and time of day
- */
-function analyzeEmailPatterns(daysBack = CONFIG.DAYS_TO_ANALYZE) {
-  const sheet = getOrCreateSheet('Email Pattern Analysis');
-
-  // Clear existing data
-  sheet.clear();
-
-  // Set headers
-  const headers = [
-    ['Sender Email', 'Sender Name', 'Email Count', 'First Email', 'Last Email',
-     'Avg per Week', 'Most Active Hour', 'Most Active Day']
-  ];
-  sheet.getRange(1, 1, 1, headers[0].length).setValues(headers)
-    .setFontWeight('bold')
-    .setBackground('#4285f4')
-    .setFontColor('white');
-
-  // Get emails from the last N days
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - daysBack);
-
-  const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
-
-  Logger.log(`Analyzing ${threads.length} threads...`);
-
-  const senderStats = {};
-  const hourStats = {};
-  const dayStats = {};
-
-  // Process each thread
-  threads.forEach(thread => {
-    const messages = thread.getMessages();
-
-    messages.forEach(message => {
-      const from = message.getFrom();
-      const email = extractEmail(from);
-      const name = extractName(from);
-      const date = message.getDate();
-      const hour = date.getHours();
-      const day = getDayName(date.getDay());
-
-      // Initialize sender stats
-      if (!senderStats[email]) {
-        senderStats[email] = {
-          name: name,
-          count: 0,
-          firstEmail: date,
-          lastEmail: date,
-          hours: {},
-          days: {}
-        };
-      }
-
-      // Update stats
-      senderStats[email].count++;
-      if (date < senderStats[email].firstEmail) senderStats[email].firstEmail = date;
-      if (date > senderStats[email].lastEmail) senderStats[email].lastEmail = date;
-
-      senderStats[email].hours[hour] = (senderStats[email].hours[hour] || 0) + 1;
-      senderStats[email].days[day] = (senderStats[email].days[day] || 0) + 1;
-    });
-  });
-
-  // Prepare data for sheet
-  const data = [];
-  Object.keys(senderStats).forEach(email => {
-    const stats = senderStats[email];
-    const daysDiff = Math.max(1, (stats.lastEmail - stats.firstEmail) / (1000 * 60 * 60 * 24));
-    const weeksElapsed = Math.max(1, daysDiff / 7);
-    const avgPerWeek = (stats.count / weeksElapsed).toFixed(2);
-
-    const mostActiveHour = Object.keys(stats.hours).reduce((a, b) =>
-      stats.hours[a] > stats.hours[b] ? a : b
-    );
-
-    const mostActiveDay = Object.keys(stats.days).reduce((a, b) =>
-      stats.days[a] > stats.days[b] ? a : b
-    );
-
-    data.push([
-      email,
-      stats.name,
-      stats.count,
-      stats.firstEmail,
-      stats.lastEmail,
-      avgPerWeek,
-      `${mostActiveHour}:00`,
-      mostActiveDay
-    ]);
-  });
-
-  // Sort by email count (descending)
-  data.sort((a, b) => b[2] - a[2]);
-
-  // Write to sheet
-  if (data.length > 0) {
-    sheet.getRange(2, 1, data.length, data[0].length).setValues(data);
-    sheet.autoResizeColumns(1, data[0].length);
-  }
-
-  notify(
-    `Analyzed ${data.length} unique senders from ${threads.length} threads`,
-    'Analysis Complete',
-    5
-  );
-
-  return data;
-}
-
 // ==================== BULK UNSUBSCRIBE ====================
-
-/**
- * Find all emails with unsubscribe links
- */
-function findUnsubscribeEmails(daysBack = CONFIG.DAYS_TO_ANALYZE) {
-  const sheet = getOrCreateSheet('Unsubscribe Links');
-  sheet.clear();
-
-  const headers = [
-    ['Select', 'Sender Email', 'Sender Name', 'Subject', 'Date', 'Unsubscribe Link', 'Thread ID']
-  ];
-  sheet.getRange(1, 1, 1, headers[0].length).setValues(headers)
-    .setFontWeight('bold')
-    .setBackground('#ea4335')
-    .setFontColor('white');
-
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - daysBack);
-
-  const query = `after:${formatDateForQuery(cutoffDate)} unsubscribe`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
-
-  const data = [];
-
-  threads.forEach(thread => {
-    const messages = thread.getMessages();
-    const latestMessage = messages[messages.length - 1];
-
-    const from = latestMessage.getFrom();
-    const email = extractEmail(from);
-    const name = extractName(from);
-    const subject = latestMessage.getSubject();
-    const date = latestMessage.getDate();
-    const body = latestMessage.getBody();
-
-    // Extract unsubscribe link
-    const unsubLink = extractUnsubscribeLink(body, latestMessage.getRawContent());
-
-    if (unsubLink && unsubLink !== 'Not found') {
-      data.push([
-        false, // Checkbox for selection
-        email,
-        name,
-        subject,
-        date,
-        unsubLink,
-        thread.getId()
-      ]);
-    }
-  });
-
-  // Sort by sender email
-  data.sort((a, b) => a[1].localeCompare(b[1]));
-
-  if (data.length > 0) {
-    sheet.getRange(2, 1, data.length, data[0].length).setValues(data);
-
-    // Add checkboxes to first column
-    sheet.getRange(2, 1, data.length, 1).insertCheckboxes();
-    sheet.autoResizeColumns(1, data[0].length);
-  }
-
-  notify(
-    `Found ${data.length} emails with unsubscribe links`,
-    'Search Complete',
-    5
-  );
-
-  return data;
-}
 
 /**
  * Bulk unsubscribe from selected emails
@@ -412,7 +824,11 @@ function bulkUnsubscribe() {
   }
 
   const data = sheet.getDataRange().getValues();
-  const selected = data.slice(1).filter(row => row[0] === true);
+  if (!data[1] || data[1][0] !== 'Select') {
+    SpreadsheetApp.getUi().alert('The Unsubscribe Links sheet is out of date. Run "Find Unsubscribe Links" again.');
+    return;
+  }
+  const selected = data.slice(2).filter(row => row[0] === true);
 
   if (selected.length === 0) {
     SpreadsheetApp.getUi().alert('No rows are ticked. Tick the emails you want to archive first.');
@@ -456,75 +872,6 @@ function bulkUnsubscribe() {
     'Archive Complete',
     10
   );
-}
-
-// ==================== CSV EXPORT ====================
-
-/**
- * Export email data to CSV format
- */
-function exportEmailsToCSV(daysBack = CONFIG.DAYS_TO_ANALYZE) {
-  const sheet = getOrCreateSheet('Email Export');
-  sheet.clear();
-
-  const headers = [
-    ['Date', 'Time', 'From Email', 'From Name', 'To', 'Subject', 'Labels',
-     'Is Read', 'Has Attachments', 'Thread ID', 'Message ID']
-  ];
-  sheet.getRange(1, 1, 1, headers[0].length).setValues(headers)
-    .setFontWeight('bold')
-    .setBackground('#34a853')
-    .setFontColor('white');
-
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - daysBack);
-
-  const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
-
-  const data = [];
-
-  threads.forEach(thread => {
-    const messages = thread.getMessages();
-    const labels = thread.getLabels().map(l => l.getName()).join(', ');
-
-    messages.forEach(message => {
-      const date = message.getDate();
-      const from = message.getFrom();
-      const email = extractEmail(from);
-      const name = extractName(from);
-
-      data.push([
-        Utilities.formatDate(date, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
-        Utilities.formatDate(date, Session.getScriptTimeZone(), 'HH:mm:ss'),
-        email,
-        name,
-        message.getTo(),
-        message.getSubject(),
-        labels,
-        !message.isUnread(),
-        message.getAttachments().length > 0,
-        thread.getId(),
-        message.getId()
-      ]);
-    });
-  });
-
-  // Sort by date (newest first)
-  data.sort((a, b) => new Date(b[0] + ' ' + b[1]) - new Date(a[0] + ' ' + a[1]));
-
-  if (data.length > 0) {
-    sheet.getRange(2, 1, data.length, data[0].length).setValues(data);
-    sheet.autoResizeColumns(1, data[0].length);
-  }
-
-  notify(
-    `Exported ${data.length} emails. Download as CSV: File > Download > CSV`,
-    'Export Complete',
-    10
-  );
-
-  return data;
 }
 
 // ==================== AUTO DELETE/ARCHIVE ====================
@@ -838,111 +1185,6 @@ const DUP_COL = { SELECT: 0, TYPE: 1, SUBJECT: 2, FROM: 3, NAME: 4, DATE: 5, SIZ
 const DUP_FIRST_DATA_ROW = 3; // row 1 = summary, row 2 = headers
 
 /**
- * Find duplicate emails.
- *
- * A duplicate is a message with the same sender, the same subject (ignoring Re:/Fwd:)
- * and the same body text as another message, arriving within CONFIG.DUPLICATE_TIME_WINDOW
- * seconds of it. Each message belongs to at most one group. In each group the oldest copy
- * is unticked (kept) and the rest are ticked.
- */
-function findDuplicateEmails(daysBack = CONFIG.DAYS_TO_ANALYZE) {
-  const sheet = getOrCreateSheet(DUPLICATES_SHEET);
-  sheet.clear();
-
-  const headers = [
-    ['Select', 'Type', 'Subject', 'From Email', 'From Name', 'Date', 'Approx Size',
-     'Copies in Group', 'Thread ID', 'Message ID', 'Group ID']
-  ];
-  sheet.getRange(1, 1, 1, headers[0].length).setValues(headers)
-    .setFontWeight('bold')
-    .setBackground('#9c27b0')
-    .setFontColor('white');
-
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - daysBack);
-
-  const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
-
-  Logger.log(`Analyzing ${threads.length} threads for duplicates...`);
-
-  const records = [];
-  threads.forEach(thread => {
-    thread.getMessages().forEach(message => {
-      const from = message.getFrom();
-      const body = (message.getPlainBody() || '').replace(/\s+/g, ' ').trim();
-      records.push({
-        subject: message.getSubject(),
-        from: extractEmail(from),
-        name: extractName(from),
-        date: message.getDate(),
-        size: body.length,
-        bodyDigest: digestHex(body),
-        threadId: thread.getId(),
-        messageId: message.getId()
-      });
-    });
-  });
-
-  const groups = groupDuplicates(records, CONFIG.DUPLICATE_TIME_WINDOW);
-
-  const data = [];
-  let potentialSavings = 0;
-  groups.forEach(group => {
-    group.messages.forEach((msg, index) => {
-      const isKeep = index === 0; // oldest copy is kept by default
-      if (!isKeep) potentialSavings += msg.size;
-      data.push([
-        !isKeep,
-        group.type,
-        msg.subject,
-        msg.from,
-        msg.name,
-        msg.date,
-        formatBytes(msg.size),
-        group.messages.length,
-        msg.threadId,
-        msg.messageId,
-        group.groupId
-      ]);
-    });
-  });
-
-  if (data.length > 0) {
-    sheet.getRange(2, 1, data.length, data[0].length).setValues(data);
-    sheet.getRange(2, 1, data.length, 1).insertCheckboxes();
-
-    // Shade alternate groups in one call instead of one call per row
-    const backgrounds = data.map(row => {
-      const color = row[DUP_COL.GROUP_ID] % 2 === 0 ? '#f3f3f3' : '#ffffff';
-      return row.map(() => color);
-    });
-    sheet.getRange(2, 1, data.length, data[0].length).setBackgrounds(backgrounds);
-
-    sheet.autoResizeColumns(1, data[0].length);
-  }
-
-  const extraCopies = data.length - groups.length;
-
-  notify(
-    `Found ${groups.length} duplicate groups (${extraCopies} extra copies). Potential space savings: ${formatBytes(potentialSavings)}`,
-    'Duplicate Detection Complete',
-    10
-  );
-
-  // Add summary at the top
-  sheet.insertRowBefore(1);
-  sheet.getRange(1, 1, 1, 6).merge()
-    .setValue(`SUMMARY: ${groups.length} groups, ${extraCopies} extra copies ticked | Potential savings: ${formatBytes(potentialSavings)} | ` +
-      `The oldest copy in each group is unticked (kept). Searched ${threads.length} threads.`)
-    .setBackground('#9c27b0')
-    .setFontColor('white')
-    .setFontWeight('bold');
-
-  return groups;
-}
-
-/**
  * Group messages into duplicate sets. Pure function (no Gmail calls), so it can be tested.
  *
  * @param {Object[]} records  {subject, from, date, bodyDigest, threadId, messageId, ...}
@@ -1248,117 +1490,6 @@ function parseSizeToBytes(sizeStr) {
 // ==================== ATTACHMENT MANAGEMENT ====================
 
 /**
- * Analyze all attachments in inbox
- */
-function analyzeAttachments(daysBack = CONFIG.DAYS_TO_ANALYZE) {
-  const sheet = getOrCreateSheet('Attachment Analysis');
-  sheet.clear();
-
-  const headers = [
-    ['Select', 'Filename', 'Type', 'Size', 'Sender Email', 'Sender Name',
-     'Subject', 'Date', 'Thread ID', 'Message ID', 'Hash']
-  ];
-  sheet.getRange(1, 1, 1, headers[0].length).setValues(headers)
-    .setFontWeight('bold')
-    .setBackground('#ff6f00')
-    .setFontColor('white');
-
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - daysBack);
-
-  const query = `has:attachment after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
-
-  Logger.log(`Analyzing attachments from ${threads.length} threads...`);
-
-  const data = [];
-  let totalSize = 0;
-  const fileTypes = {};
-  const senderStats = {};
-
-  threads.forEach(thread => {
-    const messages = thread.getMessages();
-
-    messages.forEach(message => {
-      const attachments = message.getAttachments();
-
-      if (attachments.length === 0) return;
-
-      const from = message.getFrom();
-      const email = extractEmail(from);
-      const name = extractName(from);
-      const subject = message.getSubject();
-      const date = message.getDate();
-
-      attachments.forEach(attachment => {
-        const filename = attachment.getName();
-        const size = attachment.getSize();
-        const sizeInMB = size / (1024 * 1024);
-
-        // Skip very small files
-        if (sizeInMB < CONFIG.MIN_ATTACHMENT_SIZE) return;
-
-        const contentType = attachment.getContentType();
-        const extension = getFileExtension(filename);
-        const hash = getAttachmentHash(attachment);
-
-        totalSize += size;
-
-        // Track file types
-        fileTypes[extension] = (fileTypes[extension] || 0) + 1;
-
-        // Track sender stats
-        if (!senderStats[email]) {
-          senderStats[email] = { count: 0, totalSize: 0 };
-        }
-        senderStats[email].count++;
-        senderStats[email].totalSize += size;
-
-        data.push([
-          false, // Checkbox for selection
-          filename,
-          extension,
-          formatBytes(size),
-          email,
-          name,
-          subject,
-          date,
-          thread.getId(),
-          message.getId(),
-          hash
-        ]);
-      });
-    });
-  });
-
-  // Sort by size (largest first)
-  data.sort((a, b) => parseSizeToBytes(b[3]) - parseSizeToBytes(a[3]));
-
-  if (data.length > 0) {
-    sheet.getRange(2, 1, data.length, data[0].length).setValues(data);
-    sheet.getRange(2, 1, data.length, 1).insertCheckboxes();
-    sheet.autoResizeColumns(1, data[0].length);
-  }
-
-  // Add summary
-  sheet.insertRowBefore(1);
-  const summary = `SUMMARY: ${data.length} attachments found | Total size: ${formatBytes(totalSize)} | Types: ${Object.keys(fileTypes).length}`;
-  sheet.getRange(1, 1, 1, 6).merge()
-    .setValue(summary)
-    .setBackground('#ff6f00')
-    .setFontColor('white')
-    .setFontWeight('bold');
-
-  notify(
-    `Found ${data.length} attachments totaling ${formatBytes(totalSize)}`,
-    'Attachment Analysis Complete',
-    5
-  );
-
-  return data;
-}
-
-/**
  * Backup selected attachments to Google Drive
  */
 function backupAttachmentsToDrive() {
@@ -1452,125 +1583,6 @@ function backupAttachmentsToDrive() {
 }
 
 /**
- * Find duplicate attachments based on content hash
- */
-function findDuplicateAttachments(daysBack = CONFIG.DAYS_TO_ANALYZE) {
-  const sheet = getOrCreateSheet('Duplicate Attachments');
-  sheet.clear();
-
-  const headers = [
-    ['Select', 'Filename', 'Type', 'Size', 'Count', 'Total Size',
-     'Senders', 'First Date', 'Last Date', 'Hash']
-  ];
-  sheet.getRange(1, 1, 1, headers[0].length).setValues(headers)
-    .setFontWeight('bold')
-    .setBackground('#e91e63')
-    .setFontColor('white');
-
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - daysBack);
-
-  const query = `has:attachment after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
-
-  Logger.log(`Scanning for duplicate attachments in ${threads.length} threads...`);
-
-  const attachmentIndex = {};
-
-  threads.forEach(thread => {
-    const messages = thread.getMessages();
-
-    messages.forEach(message => {
-      const attachments = message.getAttachments();
-
-      if (attachments.length === 0) return;
-
-      const from = message.getFrom();
-      const email = extractEmail(from);
-      const date = message.getDate();
-
-      attachments.forEach(attachment => {
-        const filename = attachment.getName();
-        const size = attachment.getSize();
-        const hash = getAttachmentHash(attachment);
-
-        if (!attachmentIndex[hash]) {
-          attachmentIndex[hash] = {
-            filename: filename,
-            type: getFileExtension(filename),
-            size: size,
-            count: 0,
-            senders: new Set(),
-            dates: []
-          };
-        }
-
-        attachmentIndex[hash].count++;
-        attachmentIndex[hash].senders.add(email);
-        attachmentIndex[hash].dates.push(date);
-      });
-    });
-  });
-
-  // Find duplicates (count > 1)
-  const data = [];
-  let totalWaste = 0;
-
-  Object.keys(attachmentIndex).forEach(hash => {
-    const att = attachmentIndex[hash];
-
-    if (att.count > 1) {
-      const totalSize = att.size * att.count;
-      const wastedSize = att.size * (att.count - 1);
-      totalWaste += wastedSize;
-
-      att.dates.sort((a, b) => a - b);
-      const firstDate = att.dates[0];
-      const lastDate = att.dates[att.dates.length - 1];
-
-      data.push([
-        false, // Checkbox
-        att.filename,
-        att.type,
-        formatBytes(att.size),
-        att.count,
-        formatBytes(totalSize),
-        Array.from(att.senders).join(', '),
-        firstDate,
-        lastDate,
-        hash
-      ]);
-    }
-  });
-
-  // Sort by total size (largest waste first)
-  data.sort((a, b) => parseSizeToBytes(b[5]) - parseSizeToBytes(a[5]));
-
-  if (data.length > 0) {
-    sheet.getRange(2, 1, data.length, data[0].length).setValues(data);
-    sheet.getRange(2, 1, data.length, 1).insertCheckboxes();
-    sheet.autoResizeColumns(1, data[0].length);
-  }
-
-  // Add summary
-  sheet.insertRowBefore(1);
-  const summary = `SUMMARY: ${data.length} duplicate attachments found | Wasted space: ${formatBytes(totalWaste)} | Keep 1 copy of each to save space`;
-  sheet.getRange(1, 1, 1, 6).merge()
-    .setValue(summary)
-    .setBackground('#e91e63')
-    .setFontColor('white')
-    .setFontWeight('bold');
-
-  notify(
-    `Found ${data.length} duplicate attachments wasting ${formatBytes(totalWaste)}`,
-    'Duplicate Detection Complete',
-    5
-  );
-
-  return data;
-}
-
-/**
  * Get or create a Drive folder
  */
 function getOrCreateDriveFolder(folderName, parentFolder = null) {
@@ -1610,262 +1622,6 @@ function getAttachmentHash(attachment) {
   const type = attachment.getContentType();
 
   return `${name}|${size}|${type}`;
-}
-
-// ==================== VISUAL DASHBOARD ====================
-
-/**
- * Create visual dashboard with charts
- */
-function createVisualDashboard(daysBack = CONFIG.DAYS_TO_ANALYZE) {
-  const sheet = getOrCreateSheet('Visual Dashboard');
-  sheet.clear();
-
-  // Title
-  sheet.getRange('A1').setValue('VISUAL DASHBOARD')
-    .setFontSize(18)
-    .setFontWeight('bold')
-    .setFontColor('#1a73e8');
-
-  sheet.getRange('A2').setValue(`Generated: ${new Date()} | Last ${daysBack} days`)
-    .setFontStyle('italic')
-    .setFontColor('#5f6368');
-
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - daysBack);
-
-  const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
-
-  Logger.log(`Creating dashboard from ${threads.length} threads...`);
-
-  // Collect data for charts
-  const senderCounts = {};
-  const domainCounts = {};
-  const hourCounts = Array(24).fill(0);
-  const dayCounts = {};
-  const labelCounts = {};
-  const categoryCounts = {};
-  let totalMessages = 0;
-  let totalUnread = 0;
-  let totalWithAttachments = 0;
-  let attachmentSize = 0;
-
-  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-  days.forEach(day => dayCounts[day] = 0);
-
-  threads.forEach(thread => {
-    const messages = thread.getMessages();
-    totalMessages += messages.length;
-    if (thread.isUnread()) totalUnread++;
-
-    // Labels
-    thread.getLabels().forEach(label => {
-      const labelName = label.getName();
-      labelCounts[labelName] = (labelCounts[labelName] || 0) + 1;
-    });
-
-    messages.forEach(message => {
-      const from = message.getFrom();
-      const email = extractEmail(from);
-      const domain = email.split('@')[1] || 'unknown';
-      const date = message.getDate();
-      const hour = date.getHours();
-      const day = days[date.getDay()];
-
-      // Count senders
-      senderCounts[email] = (senderCounts[email] || 0) + 1;
-      domainCounts[domain] = (domainCounts[domain] || 0) + 1;
-
-      // Time distribution
-      hourCounts[hour]++;
-      dayCounts[day]++;
-
-      // Attachments
-      const attachments = message.getAttachments();
-      if (attachments.length > 0) {
-        totalWithAttachments++;
-        attachments.forEach(att => {
-          attachmentSize += att.getSize();
-        });
-      }
-    });
-  });
-
-  // === CHART 1: Top 10 Senders (Pie Chart) ===
-  let row = 4;
-  sheet.getRange(row, 1).setValue('Top 10 Senders')
-    .setFontSize(14)
-    .setFontWeight('bold')
-    .setFontColor('#1a73e8');
-  row += 1;
-
-  const topSenders = Object.entries(senderCounts)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10);
-
-  sheet.getRange(row, 1, 1, 2).setValues([['Sender', 'Count']])
-    .setFontWeight('bold')
-    .setBackground('#e8f0fe');
-  row++;
-
-  if (topSenders.length > 0) {
-    sheet.getRange(row, 1, topSenders.length, 2).setValues(topSenders);
-
-    // Create pie chart
-    const chartRange = sheet.getRange(row - 1, 1, topSenders.length + 1, 2);
-    const chart1 = sheet.newChart()
-      .setChartType(Charts.ChartType.PIE)
-      .addRange(chartRange)
-      .setPosition(row - 1, 4, 0, 0)
-      .setOption('title', 'Top 10 Email Senders')
-      .setOption('width', 500)
-      .setOption('height', 300)
-      .setOption('is3D', true)
-      .setOption('legend', {position: 'right'})
-      .build();
-    sheet.insertChart(chart1);
-
-    row += topSenders.length + 2;
-  }
-
-  // === CHART 2: Email Distribution by Hour (Column Chart) ===
-  sheet.getRange(row, 1).setValue('Emails by Hour of Day')
-    .setFontSize(14)
-    .setFontWeight('bold')
-    .setFontColor('#1a73e8');
-  row += 1;
-
-  sheet.getRange(row, 1, 1, 2).setValues([['Hour', 'Emails']])
-    .setFontWeight('bold')
-    .setBackground('#e8f0fe');
-  row++;
-
-  const hourData = hourCounts.map((count, hour) => [`${hour}:00`, count]);
-  sheet.getRange(row, 1, hourData.length, 2).setValues(hourData);
-
-  const chartRange2 = sheet.getRange(row - 1, 1, hourData.length + 1, 2);
-  const chart2 = sheet.newChart()
-    .setChartType(Charts.ChartType.COLUMN)
-    .addRange(chartRange2)
-    .setPosition(row - 1, 4, 0, 0)
-    .setOption('title', 'Email Distribution by Hour')
-    .setOption('width', 600)
-    .setOption('height', 300)
-    .setOption('legend', {position: 'none'})
-    .setOption('hAxis', {title: 'Hour of Day'})
-    .setOption('vAxis', {title: 'Number of Emails'})
-    .setOption('colors', ['#1a73e8'])
-    .build();
-  sheet.insertChart(chart2);
-
-  row += hourData.length + 2;
-
-  // === CHART 3: Email Distribution by Day (Bar Chart) ===
-  sheet.getRange(row, 1).setValue('Emails by Day of Week')
-    .setFontSize(14)
-    .setFontWeight('bold')
-    .setFontColor('#1a73e8');
-  row += 1;
-
-  sheet.getRange(row, 1, 1, 2).setValues([['Day', 'Emails']])
-    .setFontWeight('bold')
-    .setBackground('#e8f0fe');
-  row++;
-
-  const dayData = days.map(day => [day, dayCounts[day]]);
-  sheet.getRange(row, 1, dayData.length, 2).setValues(dayData);
-
-  const chartRange3 = sheet.getRange(row - 1, 1, dayData.length + 1, 2);
-  const chart3 = sheet.newChart()
-    .setChartType(Charts.ChartType.BAR)
-    .addRange(chartRange3)
-    .setPosition(row - 1, 4, 0, 0)
-    .setOption('title', 'Email Distribution by Day of Week')
-    .setOption('width', 500)
-    .setOption('height', 300)
-    .setOption('legend', {position: 'none'})
-    .setOption('hAxis', {title: 'Number of Emails'})
-    .setOption('colors', ['#34a853'])
-    .build();
-  sheet.insertChart(chart3);
-
-  row += dayData.length + 2;
-
-  // === CHART 4: Top Domains (Bar Chart) ===
-  sheet.getRange(row, 1).setValue('Top 10 Sender Domains')
-    .setFontSize(14)
-    .setFontWeight('bold')
-    .setFontColor('#1a73e8');
-  row += 1;
-
-  const topDomains = Object.entries(domainCounts)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10);
-
-  sheet.getRange(row, 1, 1, 2).setValues([['Domain', 'Emails']])
-    .setFontWeight('bold')
-    .setBackground('#e8f0fe');
-  row++;
-
-  if (topDomains.length > 0) {
-    sheet.getRange(row, 1, topDomains.length, 2).setValues(topDomains);
-
-    const chartRange4 = sheet.getRange(row - 1, 1, topDomains.length + 1, 2);
-    const chart4 = sheet.newChart()
-      .setChartType(Charts.ChartType.BAR)
-      .addRange(chartRange4)
-      .setPosition(row - 1, 4, 0, 0)
-      .setOption('title', 'Top 10 Sender Domains')
-      .setOption('width', 500)
-      .setOption('height', 350)
-      .setOption('legend', {position: 'none'})
-      .setOption('hAxis', {title: 'Number of Emails'})
-      .setOption('colors', ['#fbbc04'])
-      .build();
-    sheet.insertChart(chart4);
-
-    row += topDomains.length + 2;
-  }
-
-  // === Summary Stats (Card-style) ===
-  const summaryRow = 4;
-  const summaryCol = 10;
-
-  sheet.getRange(summaryRow, summaryCol).setValue('SUMMARY STATISTICS')
-    .setFontSize(12)
-    .setFontWeight('bold')
-    .setBackground('#1a73e8')
-    .setFontColor('white');
-
-  const summaryData = [
-    ['Total Threads', threads.length],
-    ['Total Messages', totalMessages],
-    ['Unread', totalUnread],
-    ['Read', threads.length - totalUnread],
-    ['With Attachments', totalWithAttachments],
-    ['Attachment Size', formatBytes(attachmentSize)],
-    ['Avg Msgs/Thread', (totalMessages / threads.length).toFixed(2)],
-    ['Unique Senders', Object.keys(senderCounts).length],
-    ['Unique Domains', Object.keys(domainCounts).length]
-  ];
-
-  sheet.getRange(summaryRow + 1, summaryCol, summaryData.length, 2)
-    .setValues(summaryData)
-    .setBorder(true, true, true, true, true, true);
-
-  sheet.getRange(summaryRow + 1, summaryCol, summaryData.length, 1)
-    .setFontWeight('bold')
-    .setBackground('#f1f3f4');
-
-  sheet.autoResizeColumns(1, 2);
-  sheet.autoResizeColumns(summaryCol, 2);
-
-  notify(
-    'Visual dashboard created with 4 charts and summary statistics!',
-    'Dashboard Complete',
-    5
-  );
 }
 
 // ==================== SAVED QUERIES / FILTER BUILDER ====================
@@ -2144,157 +1900,6 @@ function createQueryTemplates() {
   );
 }
 
-// ==================== CUSTOM REPORTS ====================
-
-/**
- * Generate comprehensive inbox statistics report
- */
-function generateInboxReport(daysBack = CONFIG.DAYS_TO_ANALYZE) {
-  const sheet = getOrCreateSheet('Inbox Statistics');
-  sheet.clear();
-
-  // Title
-  sheet.getRange('A1').setValue('GMAIL INBOX STATISTICS REPORT')
-    .setFontSize(16)
-    .setFontWeight('bold');
-
-  sheet.getRange('A2').setValue(`Generated: ${new Date()}`)
-    .setFontStyle('italic');
-
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - daysBack);
-
-  const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
-
-  let totalMessages = 0;
-  let totalUnread = 0;
-  let totalWithAttachments = 0;
-  const categoryCounts = {};
-  const labelCounts = {};
-  const hourDistribution = Array(24).fill(0);
-  const dayDistribution = {};
-  const domainCounts = {};
-
-  threads.forEach(thread => {
-    const messages = thread.getMessages();
-    totalMessages += messages.length;
-
-    if (thread.isUnread()) totalUnread++;
-
-    messages.forEach(message => {
-      if (message.getAttachments().length > 0) totalWithAttachments++;
-
-      const date = message.getDate();
-      const hour = date.getHours();
-      const day = getDayName(date.getDay());
-
-      hourDistribution[hour]++;
-      dayDistribution[day] = (dayDistribution[day] || 0) + 1;
-
-      const from = message.getFrom();
-      const email = extractEmail(from);
-      const domain = email.split('@')[1] || 'unknown';
-      domainCounts[domain] = (domainCounts[domain] || 0) + 1;
-    });
-
-    const labels = thread.getLabels();
-    labels.forEach(label => {
-      const labelName = label.getName();
-      labelCounts[labelName] = (labelCounts[labelName] || 0) + 1;
-    });
-  });
-
-  // Summary Statistics
-  let row = 4;
-  sheet.getRange(row, 1).setValue('SUMMARY STATISTICS').setFontWeight('bold').setFontSize(14);
-  row += 2;
-
-  const summaryData = [
-    ['Total Threads', threads.length],
-    ['Total Messages', totalMessages],
-    ['Unread Threads', totalUnread],
-    ['Read Threads', threads.length - totalUnread],
-    ['Threads with Attachments', totalWithAttachments],
-    ['Average Messages per Thread', (totalMessages / threads.length).toFixed(2)],
-    ['Unread Percentage', `${((totalUnread / threads.length) * 100).toFixed(1)}%`]
-  ];
-
-  sheet.getRange(row, 1, summaryData.length, 2).setValues(summaryData);
-  sheet.getRange(row, 1, summaryData.length, 1).setFontWeight('bold');
-  row += summaryData.length + 2;
-
-  // Top Domains
-  sheet.getRange(row, 1).setValue('TOP 10 SENDER DOMAINS').setFontWeight('bold').setFontSize(14);
-  row += 1;
-  sheet.getRange(row, 1, 1, 2).setValues([['Domain', 'Count']])
-    .setFontWeight('bold')
-    .setBackground('#4285f4')
-    .setFontColor('white');
-  row += 1;
-
-  const topDomains = Object.entries(domainCounts)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10);
-
-  if (topDomains.length > 0) {
-    sheet.getRange(row, 1, topDomains.length, 2).setValues(topDomains);
-    row += topDomains.length + 2;
-  }
-
-  // Email Distribution by Hour
-  sheet.getRange(row, 1).setValue('EMAIL DISTRIBUTION BY HOUR').setFontWeight('bold').setFontSize(14);
-  row += 1;
-  sheet.getRange(row, 1, 1, 2).setValues([['Hour', 'Count']])
-    .setFontWeight('bold')
-    .setBackground('#34a853')
-    .setFontColor('white');
-  row += 1;
-
-  const hourData = hourDistribution.map((count, hour) => [`${hour}:00`, count]);
-  sheet.getRange(row, 1, hourData.length, 2).setValues(hourData);
-  row += hourData.length + 2;
-
-  // Email Distribution by Day
-  sheet.getRange(row, 1).setValue('EMAIL DISTRIBUTION BY DAY').setFontWeight('bold').setFontSize(14);
-  row += 1;
-  sheet.getRange(row, 1, 1, 2).setValues([['Day', 'Count']])
-    .setFontWeight('bold')
-    .setBackground('#ea4335')
-    .setFontColor('white');
-  row += 1;
-
-  const daysOrder = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-  const dayData = daysOrder.map(day => [day, dayDistribution[day] || 0]);
-  sheet.getRange(row, 1, dayData.length, 2).setValues(dayData);
-  row += dayData.length + 2;
-
-  // Top Labels
-  if (Object.keys(labelCounts).length > 0) {
-    sheet.getRange(row, 1).setValue('TOP 10 LABELS').setFontWeight('bold').setFontSize(14);
-    row += 1;
-    sheet.getRange(row, 1, 1, 2).setValues([['Label', 'Thread Count']])
-      .setFontWeight('bold')
-      .setBackground('#fbbc04')
-      .setFontColor('white');
-    row += 1;
-
-    const topLabels = Object.entries(labelCounts)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 10);
-
-    sheet.getRange(row, 1, topLabels.length, 2).setValues(topLabels);
-  }
-
-  sheet.autoResizeColumns(1, 2);
-
-  notify(
-    'Inbox statistics report generated successfully!',
-    'Report Complete',
-    5
-  );
-}
-
 // ==================== HELPER FUNCTIONS ====================
 
 /**
@@ -2393,28 +1998,6 @@ function extractName(fromString) {
 function getDayName(dayNum) {
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   return days[dayNum];
-}
-
-/**
- * Extract unsubscribe link from email body and headers
- */
-function extractUnsubscribeLink(body, rawContent) {
-  // Try to find unsubscribe link in body
-  const patterns = [
-    /<a[^>]+href=["']([^"']*unsubscribe[^"']*)["']/i,
-    /https?:\/\/[^\s<>"]+unsubscribe[^\s<>"]*/i,
-    /<a[^>]+href=["']([^"']*opt-out[^"']*)["']/i,
-    /List-Unsubscribe:\s*<([^>]+)>/i
-  ];
-
-  for (let pattern of patterns) {
-    const match = body.match(pattern) || rawContent.match(pattern);
-    if (match) {
-      return match[1] || match[0];
-    }
-  }
-
-  return 'Not found';
 }
 
 /**
@@ -2660,15 +2243,22 @@ function sendWeeklySummary() {
  */
 function buildWeeklySummary() {
   const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-  const threads = GmailApp.search(`after:${Math.floor(since.getTime() / 1000)}`, 0, CONFIG.MAX_THREADS);
+  const found = searchAllThreads(`after:${Math.floor(since.getTime() / 1000)}`, Date.now() + 3 * 60 * 1000);
+  const threads = found.threads;
 
   const senderCounts = {};
   let messageCount = 0;
   let unreadThreads = 0;
 
-  threads.forEach(thread => {
+  // Fetch messages 100 conversations at a time (one Gmail request per batch)
+  const messagesByThread = [];
+  for (let i = 0; i < threads.length; i += 100) {
+    GmailApp.getMessagesForThreads(threads.slice(i, i + 100)).forEach(m => messagesByThread.push(m));
+  }
+
+  threads.forEach((thread, i) => {
     if (thread.isUnread()) unreadThreads++;
-    thread.getMessages().forEach(message => {
+    messagesByThread[i].forEach(message => {
       if (message.getDate() < since) return;
       messageCount++;
       const email = extractEmail(message.getFrom());
@@ -2683,7 +2273,7 @@ function buildWeeklySummary() {
   const logSheet = getSpreadsheet().getSheetByName(CONFIG.ACTIVITY_LOG_SHEET);
   if (logSheet && logSheet.getLastRow() > 1) {
     logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 3).getValues().forEach(row => {
-      if (row[0] instanceof Date && row[0] >= since) {
+      if (isDate(row[0]) && row[0] >= since) {
         const key = `${row[1]}: ${row[2]}`;
         actions[key] = (actions[key] || 0) + 1;
       }
@@ -2693,7 +2283,7 @@ function buildWeeklySummary() {
   return {
     since: since,
     threadCount: threads.length,
-    capped: threads.length === CONFIG.MAX_THREADS,
+    capped: !found.complete,
     messageCount: messageCount,
     unreadThreads: unreadThreads,
     inboxUnread: GmailApp.getInboxUnreadCount(),
@@ -2706,7 +2296,7 @@ function buildWeeklySummary() {
 function sendSummaryEmail(s) {
   const tz = Session.getScriptTimeZone();
   const range = `${Utilities.formatDate(s.since, tz, 'MMM d')} – ${Utilities.formatDate(new Date(), tz, 'MMM d')}`;
-  const cap = s.capped ? ` (first ${CONFIG.MAX_THREADS} threads only)` : '';
+  const cap = s.capped ? ' (partial: stopped at the time limit)' : '';
 
   const senderRows = s.topSenders
     .map(([email, count]) => `<tr><td>${htmlEscape(email)}</td><td align="right">${count}</td></tr>`).join('');
@@ -2892,4 +2482,488 @@ function runNewMailRules() {
  */
 function runNewMailRulesNow() {
   SpreadsheetApp.getUi().alert(runNewMailRules());
+}
+
+// ==================== MAILBOX SCAN (shared data for all reports) ====================
+//
+// One scan reads every conversation in the date range, page by page, and stores a compact
+// copy in hidden sheets. Every report is built from that copy, so Gmail is read once instead
+// of once per report, and nothing is capped at 500 threads. If a scan can't finish inside
+// Google's 6-minute limit it saves its place and continues in a background trigger.
+
+const SCAN_SHEETS = {
+  MESSAGES: '_Scan Messages',
+  ATTACHMENTS: '_Scan Attachments',
+  ATT_THREADS: '_Scan Attachment Threads'
+};
+const MSG = {
+  ID: 0, THREAD: 1, DATE: 2, FROM: 3, NAME: 4, TO: 5, SUBJECT: 6, UNREAD: 7, ATT_COUNT: 8,
+  ATT_BYTES: 9, BODY_SIZE: 10, BODY_DIGEST: 11, THREAD_LABELS: 12, THREAD_UNREAD: 13, UNSUB: 14
+};
+const MSG_HEADERS = ['Message ID', 'Thread ID', 'Date', 'From Email', 'From Name', 'To', 'Subject', 'Unread',
+  'Attachments', 'Attachment Bytes', 'Body Size', 'Body Digest', 'Thread Labels', 'Thread Unread', 'Unsubscribe Link'];
+const ATT = { MSG_ID: 0, THREAD: 1, DATE: 2, FROM: 3, NAME: 4, SUBJECT: 5, FILENAME: 6, TYPE: 7, SIZE: 8, HASH: 9 };
+const ATT_HEADERS = ['Message ID', 'Thread ID', 'Date', 'From Email', 'From Name', 'Subject', 'Filename',
+  'Content Type', 'Size', 'Hash'];
+const SCAN_STATE_KEY = 'SCAN_STATE';
+
+/**
+ * The data every report is built from. Reuses a recent finished scan when it covers the
+ * requested period; otherwise scans (continuing an unfinished scan of the same period).
+ *
+ * @return {{meta: Object, messages: Array[], attachments: Array[]}}
+ */
+function getDataset(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+  let state = loadScanState();
+
+  if (isScanReusable(state, daysBack)) {
+    return readDataset(state, daysBack);
+  }
+
+  const resumable = state && state.phase !== 'DONE' && state.daysBack === daysBack &&
+    Date.now() - state.startedAt < CONFIG.SCAN_MAX_AGE_HOURS * 3600 * 1000;
+  if (!resumable) state = startScan(daysBack, { buildReports: false });
+
+  const lock = LockService.getScriptLock();
+  if (lock.tryLock(5000)) {
+    try {
+      state = runScan(state, Date.now() + CONFIG.INTERACTIVE_SCAN_MS);
+    } finally {
+      lock.releaseLock();
+    }
+  }
+
+  if (state.phase !== 'DONE') {
+    // Finish in the background and refresh every report when done
+    state.buildReports = true;
+    state.emailWhenDone = true;
+    saveScanState(state);
+    scheduleScanContinuation();
+  }
+
+  return readDataset(state, daysBack);
+}
+
+/**
+ * A finished scan less than SCAN_MAX_AGE_HOURS old that covers at least daysBack days.
+ */
+function isScanReusable(state, daysBack) {
+  return !!state && state.phase === 'DONE' && state.daysBack >= daysBack &&
+    Date.now() - state.finishedAt < CONFIG.SCAN_MAX_AGE_HOURS * 3600 * 1000;
+}
+
+/**
+ * Begin a new scan: clear the hidden cache sheets and save fresh state.
+ */
+function startScan(daysBack, options) {
+  const end = Date.now();
+  const state = {
+    id: String(end),
+    daysBack: daysBack,
+    cutoff: end - daysBack * 24 * 3600 * 1000,
+    end: end,
+    phase: 'ATT_THREADS',
+    start: 0,
+    threadsScanned: 0,
+    messages: 0,
+    attachments: 0,
+    startedAt: end,
+    finishedAt: 0,
+    buildReports: !!(options && options.buildReports),
+    reportsBuilt: false,
+    emailWhenDone: false
+  };
+
+  resetScanSheet(SCAN_SHEETS.MESSAGES, MSG_HEADERS);
+  resetScanSheet(SCAN_SHEETS.ATTACHMENTS, ATT_HEADERS);
+  resetScanSheet(SCAN_SHEETS.ATT_THREADS, ['Thread ID']);
+
+  saveScanState(state);
+  return state;
+}
+
+/**
+ * The fixed Gmail search for a scan. Using exact start and end times (not "last N days")
+ * means mail arriving mid-scan can't shift the pages.
+ */
+function scanQuery(state) {
+  return `after:${Math.floor(state.cutoff / 1000)} before:${Math.floor(state.end / 1000)}`;
+}
+
+/**
+ * Scan until finished or until the deadline, saving progress after every page.
+ *
+ * Phase ATT_THREADS lists the conversations that have attachments (cheap: IDs only), so
+ * attachments are only opened where they exist. Phase MESSAGES reads every conversation.
+ * Phase CATCHUP picks up conversations that got a new reply while the scan was running:
+ * a reply moves its conversation to the front of Gmail's results, into pages already read,
+ * so without this pass it would be skipped.
+ */
+function runScan(state, deadline) {
+  const query = scanQuery(state);
+
+  if (state.phase === 'ATT_THREADS') {
+    const sheet = getScanSheet(SCAN_SHEETS.ATT_THREADS);
+    while (Date.now() < deadline) {
+      const threads = GmailApp.search(`has:attachment ${query}`, state.start, 500);
+      appendRows(sheet, threads.map(t => [t.getId()]));
+      state.start += threads.length;
+      if (threads.length < 500) {
+        state.phase = 'MESSAGES';
+        state.start = 0;
+      }
+      saveScanState(state);
+      if (state.phase !== 'ATT_THREADS') break;
+    }
+  }
+
+  if (state.phase !== 'MESSAGES' && state.phase !== 'CATCHUP') return state;
+  if (Date.now() >= deadline) return state;
+
+  const msgSheet = getScanSheet(SCAN_SHEETS.MESSAGES);
+  const attSheet = getScanSheet(SCAN_SHEETS.ATTACHMENTS);
+  const attThreads = new Set(readColumn(getScanSheet(SCAN_SHEETS.ATT_THREADS), 1));
+  // Conversations already stored, so none is stored twice if it shows up on another page
+  const seen = new Set(readColumn(msgSheet, MSG.THREAD + 1));
+
+  // Store a batch of conversations; returns how many were new
+  const store = (threads, alwaysCheckAttachments) => {
+    const fresh = threads.filter(t => !seen.has(t.getId()));
+    if (fresh.length === 0) return 0;
+    const messagesByThread = GmailApp.getMessagesForThreads(fresh);
+    const msgRows = [];
+    const attRows = [];
+    fresh.forEach((thread, i) => {
+      seen.add(thread.getId());
+      const hasAtt = alwaysCheckAttachments || attThreads.has(thread.getId());
+      const rows = scanThread(thread, messagesByThread[i], state, hasAtt);
+      rows.messages.forEach(r => msgRows.push(r));
+      rows.attachments.forEach(r => attRows.push(r));
+    });
+    appendRows(msgSheet, msgRows);
+    appendRows(attSheet, attRows);
+    if (msgRows.length) state.threadsScanned += new Set(msgRows.map(r => r[MSG.THREAD])).size;
+    state.messages += msgRows.length;
+    state.attachments += attRows.length;
+    return fresh.length;
+  };
+
+  while (state.phase === 'MESSAGES' && Date.now() < deadline) {
+    const threads = GmailApp.search(query, state.start, CONFIG.SCAN_PAGE_SIZE);
+    store(threads, false);
+    state.start += threads.length;
+    if (threads.length < CONFIG.SCAN_PAGE_SIZE) state.phase = 'CATCHUP';
+    saveScanState(state);
+  }
+
+  if (state.phase === 'CATCHUP' && Date.now() < deadline) {
+    // Only mail that arrived after the scan started, so this is usually small
+    const found = searchAllThreads(`after:${Math.floor(state.end / 1000)}`, deadline);
+    for (let i = 0; i < found.threads.length; i += 100) {
+      // Their attachment status may be missing from the list made earlier, so check directly
+      store(found.threads.slice(i, i + 100), true);
+    }
+    if (found.complete) {
+      state.phase = 'DONE';
+      state.finishedAt = Date.now();
+    }
+    saveScanState(state);
+  }
+
+  return state;
+}
+
+/**
+ * Turn one conversation into cache rows. Only messages inside the scan window are kept
+ * (a conversation can contain older messages too).
+ */
+function scanThread(thread, messages, state, hasAttachments) {
+  const out = { messages: [], attachments: [] };
+  const inWindow = messages.filter(m => {
+    const t = m.getDate().getTime();
+    return t >= state.cutoff && t < state.end;
+  });
+  if (inWindow.length === 0) return out;
+
+  const threadId = thread.getId();
+  const labels = thread.getLabels().map(l => l.getName()).join(', ');
+  const threadUnread = thread.isUnread();
+  const last = inWindow[inWindow.length - 1];
+
+  inWindow.forEach(message => {
+    const from = message.getFrom();
+    const email = extractEmail(from);
+    const name = extractName(from);
+    const date = message.getDate();
+    const subject = message.getSubject();
+    const body = (message.getPlainBody() || '').replace(/\s+/g, ' ').trim();
+
+    let attCount = 0;
+    let attBytes = 0;
+    if (hasAttachments) {
+      message.getAttachments().forEach(att => {
+        const size = att.getSize();
+        attCount++;
+        attBytes += size;
+        out.attachments.push([message.getId(), threadId, date, email, name, subject,
+          att.getName(), att.getContentType(), size, getAttachmentHash(att)]);
+      });
+    }
+
+    out.messages.push([
+      message.getId(), threadId, date, email, name, message.getTo(), subject, message.isUnread(),
+      attCount, attBytes, body.length, digestHex(body), labels, threadUnread,
+      message === last ? findUnsubscribeLink(message, body) : ''
+    ]);
+  });
+
+  return out;
+}
+
+/**
+ * Unsubscribe link for a message: the List-Unsubscribe header if present (preferring a
+ * web link over mailto:), otherwise a link in the text that mentions unsubscribe/opt-out.
+ */
+function findUnsubscribeLink(message, plainBody) {
+  let header = '';
+  try {
+    header = message.getHeader('List-Unsubscribe') || '';
+  } catch (e) {
+    header = '';
+  }
+  return parseListUnsubscribe(header) || findUnsubscribeInText(plainBody);
+}
+
+function parseListUnsubscribe(header) {
+  if (!header) return '';
+  const links = (String(header).match(/<([^>]+)>/g) || []).map(s => s.slice(1, -1).trim());
+  return links.find(l => /^https?:/i.test(l)) || links.find(l => /^mailto:/i.test(l)) || '';
+}
+
+function findUnsubscribeInText(text) {
+  if (!text) return '';
+  const match = text.match(/https?:\/\/[^\s<>"')\]]*(unsubscribe|opt-?out)[^\s<>"')\]]*/i);
+  return match ? match[0] : '';
+}
+
+/**
+ * Read the cached scan, keeping only messages from the last daysBack days of the scan.
+ */
+function readDataset(state, daysBack) {
+  const cutoff = state.end - daysBack * 24 * 3600 * 1000;
+  const messages = readScanRows(SCAN_SHEETS.MESSAGES, MSG_HEADERS.length)
+    .filter(r => isDate(r[MSG.DATE]) && r[MSG.DATE].getTime() >= cutoff);
+  const attachments = readScanRows(SCAN_SHEETS.ATTACHMENTS, ATT_HEADERS.length)
+    .filter(r => isDate(r[ATT.DATE]) && r[ATT.DATE].getTime() >= cutoff);
+
+  return {
+    meta: buildDatasetMeta(messages, state, daysBack),
+    messages: messages,
+    attachments: attachments
+  };
+}
+
+/**
+ * Facts about what a dataset actually covers. Pure function, so it can be tested.
+ */
+function buildDatasetMeta(messages, state, daysBack) {
+  let first = null;
+  let last = null;
+  const threads = new Set();
+  messages.forEach(r => {
+    const d = r[MSG.DATE];
+    if (!first || d < first) first = d;
+    if (!last || d > last) last = d;
+    threads.add(r[MSG.THREAD]);
+  });
+  return {
+    complete: state.phase === 'DONE',
+    daysBack: daysBack,
+    scannedAt: new Date(state.phase === 'DONE' ? state.finishedAt : Date.now()),
+    threadCount: threads.size,
+    messageCount: messages.length,
+    firstDate: first,
+    lastDate: last
+  };
+}
+
+/**
+ * One-line description of what a report covers, shown on every report sheet.
+ */
+function periodLabel(meta) {
+  const tz = (typeof Session !== 'undefined') ? Session.getScriptTimeZone() : 'UTC';
+  const fmt = d => Utilities.formatDate(d, tz, 'MMM d, yyyy');
+  let text = meta.messageCount === 0
+    ? `No email found in the last ${meta.daysBack} days`
+    : `${fmt(meta.firstDate)} – ${fmt(meta.lastDate)} · ${meta.threadCount.toLocaleString()} threads · ` +
+      `${meta.messageCount.toLocaleString()} messages (last ${meta.daysBack} days)`;
+  if (!meta.complete) {
+    text += ' · ⚠ PARTIAL: the scan is still running in the background and the reports will update when it finishes';
+  }
+  return text;
+}
+
+// ---------- background continuation ----------
+
+/**
+ * Trigger entry point: continue an unfinished scan, then rebuild the reports.
+ */
+function continueScan() {
+  deleteTriggersFor('continueScan');
+
+  let state = loadScanState();
+  if (!state) return;
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    scheduleScanContinuation(); // something else is running; try again shortly
+    return;
+  }
+
+  try {
+    const deadline = Date.now() + CONFIG.TRIGGER_SCAN_MS;
+    if (state.phase !== 'DONE') state = runScan(state, deadline);
+
+    if (state.phase !== 'DONE') {
+      scheduleScanContinuation();
+      return;
+    }
+
+    if (state.buildReports && !state.reportsBuilt) {
+      // Leave at least a minute for building the reports
+      if (Date.now() > deadline - 60 * 1000) {
+        scheduleScanContinuation();
+        return;
+      }
+      buildAllReports(readDataset(state, state.daysBack));
+      state.reportsBuilt = true;
+      saveScanState(state);
+      if (state.emailWhenDone) sendRefreshDoneEmail(state);
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function scheduleScanContinuation() {
+  deleteTriggersFor('continueScan');
+  ScriptApp.newTrigger('continueScan').timeBased().after(60 * 1000).create();
+}
+
+function deleteTriggersFor(handler) {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === handler) ScriptApp.deleteTrigger(t);
+  });
+}
+
+function sendRefreshDoneEmail(state) {
+  const meta = buildDatasetMeta(readScanRows(SCAN_SHEETS.MESSAGES, MSG_HEADERS.length), state, state.daysBack);
+  const url = getSpreadsheet().getUrl();
+  GmailApp.sendEmail(
+    Session.getEffectiveUser().getEmail(),
+    'Gmail Analyzer: refresh finished',
+    `All Gmail Analyzer reports have been updated.\n\n${periodLabel(meta)}\n\n${url}`
+  );
+}
+
+/**
+ * Menu: show how far the current or last scan got.
+ */
+function showScanStatus() {
+  const ui = SpreadsheetApp.getUi();
+  const state = loadScanState();
+  if (!state) {
+    ui.alert('No scan has run yet. Use "Refresh All Data".');
+    return;
+  }
+
+  const tz = Session.getScriptTimeZone();
+  const fmt = ms => Utilities.formatDate(new Date(ms), tz, 'MMM d, yyyy HH:mm');
+  const running = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'continueScan');
+  const phase = state.phase === 'DONE' ? 'Finished' :
+    state.phase === 'ATT_THREADS' ? 'Listing conversations with attachments' :
+    state.phase === 'CATCHUP' ? 'Picking up mail that arrived during the scan' : 'Reading conversations';
+
+  ui.alert('Refresh Status',
+    `Period: last ${state.daysBack} days (${fmt(state.cutoff)} – ${fmt(state.end)})\n` +
+    `Status: ${phase}${state.phase !== 'DONE' ? (running ? ' (continuing in the background)' : ' (paused)') : ''}\n` +
+    `Conversations read: ${state.threadsScanned.toLocaleString()}\n` +
+    `Messages stored: ${state.messages.toLocaleString()}\n` +
+    `Attachments stored: ${state.attachments.toLocaleString()}\n` +
+    `Started: ${fmt(state.startedAt)}` +
+    (state.finishedAt ? `\nFinished: ${fmt(state.finishedAt)}` : '') +
+    (state.buildReports ? `\nReports rebuilt: ${state.reportsBuilt ? 'yes' : 'not yet'}` : ''),
+    ui.ButtonSet.OK);
+}
+
+// ---------- state and cache storage ----------
+
+function loadScanState() {
+  const raw = PropertiesService.getScriptProperties().getProperty(SCAN_STATE_KEY);
+  return raw ? JSON.parse(raw) : null;
+}
+
+function saveScanState(state) {
+  PropertiesService.getScriptProperties().setProperty(SCAN_STATE_KEY, JSON.stringify(state));
+}
+
+function getScanSheet(name) {
+  const ss = getSpreadsheet();
+  let sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+    sheet.hideSheet();
+  }
+  return sheet;
+}
+
+function resetScanSheet(name, headers) {
+  const sheet = getScanSheet(name);
+  sheet.clear();
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+  sheet.setFrozenRows(1);
+}
+
+function appendRows(sheet, rows) {
+  if (!rows || rows.length === 0) return;
+  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, rows[0].length)
+    .setValues(rows.map(r => r.map(safeCell)));
+}
+
+function readScanRows(name, width) {
+  const sheet = getSpreadsheet().getSheetByName(name);
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  return sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+}
+
+function readColumn(sheet, column) {
+  if (sheet.getLastRow() < 2) return [];
+  return sheet.getRange(2, column, sheet.getLastRow() - 1, 1).getValues().map(r => String(r[0]));
+}
+
+/**
+ * Every conversation matching a search, page by page, stopping at the deadline.
+ * @return {{threads: GmailThread[], complete: boolean}}
+ */
+function searchAllThreads(query, deadline) {
+  const threads = [];
+  let start = 0;
+  while (Date.now() < deadline) {
+    const page = GmailApp.search(query, start, 500);
+    page.forEach(t => threads.push(t));
+    if (page.length < 500) return { threads: threads, complete: true };
+    start += page.length;
+  }
+  return { threads: threads, complete: false };
+}
+
+/**
+ * True for a real date (cells read back from a sheet are Date objects).
+ */
+function isDate(value) {
+  return Object.prototype.toString.call(value) === '[object Date]' && !isNaN(value.getTime());
+}
+
+function safeDivide(a, b) {
+  return b ? a / b : 0;
 }

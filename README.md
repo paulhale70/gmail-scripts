@@ -26,12 +26,11 @@ A comprehensive Google Apps Script for analyzing, managing, and automating your 
 ## Features
 
 ### 🔄 Refresh All Data
-- One-click refresh of all analysis sheets
-- Updates all data with latest Gmail information
+- Reads **every** email in the period once (no 500-thread cap) and builds all reports from that one scan
 - Refreshes: Pattern Analysis, Dashboard, Duplicates, Attachments, Reports, and Unsubscribe Links
-- Progress tracking with status notifications
+- Large mailboxes keep scanning in the background and email you when done
+- Every report states the exact dates and counts it covers
 - Customizable time period (default: 180 days)
-- Batch processing for efficiency
 
 ### 📊 Email Pattern Analysis
 - Analyze email senders and their frequency
@@ -134,32 +133,31 @@ The script now has permission to access your Gmail account.
 
 ### 🔄 Refresh All Data
 
-**Menu:** Gmail Analyzer > 🔄 Refresh All Data
+**Menu:** Gmail Analyzer > 🔄 Refresh All Data · progress: ⏳ Refresh Status
 
-Updates all analysis sheets with the latest Gmail data in one click. This is useful when:
-- You've received new emails since your last analysis
-- You want all sheets to reflect current data
-- You're preparing a fresh report
+Reads every email from the last 180 days once and rebuilds all six reports from that single scan:
 
-**What gets refreshed:**
 1. Email Pattern Analysis
 2. Visual Dashboard (all charts)
 3. Duplicate Emails
-4. Attachments Analysis
-5. Inbox Report
+4. Attachment Analysis
+5. Inbox Statistics
 6. Unsubscribe Links
 
-**Process:**
-1. Click the menu item
-2. Confirm the time period (default: last 180 days)
-3. Wait 2-5 minutes for completion
-4. All sheets now contain current data
+**How it works:**
+- The scan pages through **all** conversations in the period. There's no 500-thread limit, so "last 180 days" really means the last 180 days.
+- The period is fixed when the scan starts, so mail arriving during the scan can't shift the results. Conversations that get a new reply mid-scan are picked up at the end, so none are skipped or counted twice.
+- Attachments are only opened in conversations that have them.
+- Google stops scripts after 6 minutes. If your mailbox can't be read in one go, the scan saves its place and **continues in the background** about once a minute. When it finishes, every report is rebuilt and you get an email.
+- **⏳ Refresh Status** shows how far it has got.
 
-**Output:** Updates 6 existing sheets with latest information
+**Reports and the scan:** Each individual report item (e.g. *Analyze Email Patterns*) reuses a finished scan from the last 6 hours if it covers the period, so it's almost instant and doesn't read Gmail again. Otherwise it scans first.
 
-**Use Case:** Run this weekly or monthly to keep all your analyses up-to-date without clicking each feature individually.
+**Every report shows what it covers:** the first and last date, the number of threads and messages, and a ⚠ PARTIAL warning if the background scan hasn't finished yet.
 
-**Tip:** For a custom time period, run `refreshAllAnalysesCustom()` from the Apps Script editor to analyze a different number of days.
+The scan copy is kept in hidden sheets (`_Scan Messages`, `_Scan Attachments`, `_Scan Attachment Threads`). Don't edit them. They're replaced on every refresh.
+
+**Tip:** For a custom time period, run `refreshAllAnalysesCustom()` from the Apps Script editor.
 
 ### 📊 Analyze Email Patterns
 
@@ -462,7 +460,10 @@ You can modify the configuration constants at the top of the script:
 
 ```javascript
 const CONFIG = {
-  MAX_THREADS: 500,           // Maximum threads to process per run
+  SCAN_PAGE_SIZE: 100,        // Conversations read per Gmail request during a scan
+  SCAN_MAX_AGE_HOURS: 6,      // Reports reuse a finished scan this recent
+  INTERACTIVE_SCAN_MS: 3.5 * 60 * 1000, // Scan time per menu click
+  TRIGGER_SCAN_MS: 4.5 * 60 * 1000,     // Scan time per background run
   DAYS_TO_ANALYZE: 180,       // Default days to analyze (6 months)
   BATCH_SIZE: 100,            // Batch size for processing
   REPORT_FOLDER: 'Gmail Reports', // Folder name for reports
@@ -565,10 +566,7 @@ Google Apps Script has daily quotas:
 - **Script Runtime:** 6 minutes per execution (consumer accounts)
 - **Trigger Runtime:** 90 minutes total per day
 
-If you have a very large inbox, you may need to:
-- Run the script multiple times
-- Reduce `MAX_THREADS` or `DAYS_TO_ANALYZE`
-- Use more specific Gmail queries to filter emails
+Large mailboxes are handled automatically: the scan continues in the background in runs of under 5 minutes. A very large mailbox (tens of thousands of emails) can use a good share of the 90-minute daily trigger allowance. If it does, reduce `DAYS_TO_ANALYZE`.
 
 ### Unsubscribe Automation
 
@@ -585,8 +583,7 @@ Alternatively, you can use Gmail's built-in "Unsubscribe" button that appears on
 
 This means you've hit the quota limit. Solutions:
 - Wait 24 hours for quota to reset
-- Reduce `MAX_THREADS` in the CONFIG
-- Process fewer days at a time
+- Reduce `DAYS_TO_ANALYZE` to process fewer days at a time
 
 ### "TypeError: Cannot read property 'length' of null"
 
