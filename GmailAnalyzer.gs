@@ -15,7 +15,7 @@
 
 // Configuration
 const CONFIG = {
-  MAX_THREADS: 500,           // Maximum threads to process per run
+  MAX_THREADS: 500,           // Maximum threads to process per run (Gmail allows at most 500)
   DAYS_TO_ANALYZE: 180,       // Default days to analyze (6 months)
   BATCH_SIZE: 100,            // Batch size for processing
   REPORT_FOLDER: 'Gmail Reports', // Folder name for reports
@@ -62,27 +62,30 @@ function onOpen() {
  * Refresh all analysis sheets with latest Gmail data
  * Re-runs all major analyses to update all sheets with current information
  */
-function refreshAllAnalyses(daysBack = CONFIG.DAYS_TO_ANALYZE) {
-  const ui = SpreadsheetApp.getUi();
+function refreshAllAnalyses(daysBack) {
+  daysBack = resolveDays(daysBack);
+  // Null when run from a time-driven trigger, where dialogs are unavailable.
+  const ui = getUiOrNull();
 
-  // Confirm with user
-  const response = ui.alert(
-    'Refresh All Data',
-    `This will update all analysis sheets with data from the last ${daysBack} days.\n\n` +
-    'The following will be refreshed:\n' +
-    '• Email Pattern Analysis\n' +
-    '• Visual Dashboard\n' +
-    '• Duplicate Emails\n' +
-    '• Attachments Analysis\n' +
-    '• Inbox Report\n' +
-    '• Unsubscribe Links\n\n' +
-    'This may take 2-5 minutes. Continue?',
-    ui.ButtonSet.YES_NO
-  );
+  if (ui) {
+    const response = ui.alert(
+      'Refresh All Data',
+      `This will update all analysis sheets with data from the last ${daysBack} days.\n\n` +
+      'The following will be refreshed:\n' +
+      '• Email Pattern Analysis\n' +
+      '• Visual Dashboard\n' +
+      '• Duplicate Emails\n' +
+      '• Attachments Analysis\n' +
+      '• Inbox Report\n' +
+      '• Unsubscribe Links\n\n' +
+      'This may take 2-5 minutes. Continue?',
+      ui.ButtonSet.YES_NO
+    );
 
-  if (response !== ui.Button.YES) {
-    SpreadsheetApp.getActive().toast('Refresh cancelled', 'Cancelled', 3);
-    return;
+    if (response !== ui.Button.YES) {
+      SpreadsheetApp.getActive().toast('Refresh cancelled', 'Cancelled', 3);
+      return;
+    }
   }
 
   const startTime = new Date();
@@ -127,15 +130,17 @@ function refreshAllAnalyses(daysBack = CONFIG.DAYS_TO_ANALYZE) {
       ? `${Math.floor(durationSeconds / 60)}m ${durationSeconds % 60}s`
       : `${durationSeconds}s`;
 
-    // Success message
-    ui.alert(
-      'Refresh Complete! ✅',
-      `All ${completedCount} analyses have been updated with the latest data.\n\n` +
-      `Time period: Last ${daysBack} days\n` +
-      `Duration: ${durationText}\n\n` +
-      'All sheets now contain the most current information from your Gmail account.',
-      ui.ButtonSet.OK
-    );
+    Logger.log(`Refresh complete: ${completedCount} analyses, last ${daysBack} days, ${durationText}`);
+    if (ui) {
+      ui.alert(
+        'Refresh Complete! ✅',
+        `All ${completedCount} analyses have been updated with the latest data.\n\n` +
+        `Time period: Last ${daysBack} days\n` +
+        `Duration: ${durationText}\n\n` +
+        'All sheets now contain the most current information from your Gmail account.',
+        ui.ButtonSet.OK
+      );
+    }
 
     SpreadsheetApp.getActive().toast(
       `${completedCount} sheets refreshed in ${durationText}`,
@@ -144,7 +149,13 @@ function refreshAllAnalyses(daysBack = CONFIG.DAYS_TO_ANALYZE) {
     );
 
   } catch (error) {
-    // Error handling
+    Logger.log(`Refresh error after ${completedCount}/${totalTasks} tasks: ${error}`);
+
+    if (!ui) {
+      // Rethrow so the trigger run is marked failed and Google emails the failure.
+      throw error;
+    }
+
     ui.alert(
       'Refresh Error',
       `An error occurred during refresh after completing ${completedCount}/${totalTasks} tasks:\n\n` +
@@ -152,8 +163,6 @@ function refreshAllAnalyses(daysBack = CONFIG.DAYS_TO_ANALYZE) {
       'Some sheets may have been updated. Please check individual sheets.',
       ui.ButtonSet.OK
     );
-
-    Logger.log(`Refresh error: ${error}`);
     SpreadsheetApp.getActive().toast('Refresh failed - see error dialog', 'Error', 5);
   }
 }
@@ -195,7 +204,8 @@ function refreshAllAnalysesCustom() {
 /**
  * Analyze email patterns: senders, frequency, and time of day
  */
-function analyzeEmailPatterns(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+function analyzeEmailPatterns(daysBack) {
+  daysBack = resolveDays(daysBack);
   const sheet = getOrCreateSheet('Email Pattern Analysis');
 
   // Clear existing data
@@ -216,7 +226,7 @@ function analyzeEmailPatterns(daysBack = CONFIG.DAYS_TO_ANALYZE) {
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
 
   const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const threads = searchThreads(query);
 
   Logger.log(`Analyzing ${threads.length} threads...`);
 
@@ -309,7 +319,8 @@ function analyzeEmailPatterns(daysBack = CONFIG.DAYS_TO_ANALYZE) {
 /**
  * Find all emails with unsubscribe links
  */
-function findUnsubscribeEmails(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+function findUnsubscribeEmails(daysBack) {
+  daysBack = resolveDays(daysBack);
   const sheet = getOrCreateSheet('Unsubscribe Links');
   sheet.clear();
 
@@ -325,7 +336,7 @@ function findUnsubscribeEmails(daysBack = CONFIG.DAYS_TO_ANALYZE) {
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
 
   const query = `after:${formatDateForQuery(cutoffDate)} unsubscribe`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const threads = searchThreads(query);
 
   const data = [];
 
@@ -428,7 +439,8 @@ function bulkUnsubscribe() {
 /**
  * Export email data to CSV format
  */
-function exportEmailsToCSV(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+function exportEmailsToCSV(daysBack) {
+  daysBack = resolveDays(daysBack);
   const sheet = getOrCreateSheet('Email Export');
   sheet.clear();
 
@@ -445,7 +457,7 @@ function exportEmailsToCSV(daysBack = CONFIG.DAYS_TO_ANALYZE) {
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
 
   const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const threads = searchThreads(query);
 
   const data = [];
 
@@ -584,7 +596,8 @@ function setupDefaultRules(sheet) {
 /**
  * Find duplicate emails based on multiple criteria
  */
-function findDuplicateEmails(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+function findDuplicateEmails(daysBack) {
+  daysBack = resolveDays(daysBack);
   const sheet = getOrCreateSheet('Duplicate Emails');
   sheet.clear();
 
@@ -601,7 +614,7 @@ function findDuplicateEmails(daysBack = CONFIG.DAYS_TO_ANALYZE) {
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
 
   const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const threads = searchThreads(query);
 
   Logger.log(`Analyzing ${threads.length} threads for duplicates...`);
 
@@ -907,7 +920,8 @@ function parseSizeToBytes(sizeStr) {
 /**
  * Analyze all attachments in inbox
  */
-function analyzeAttachments(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+function analyzeAttachments(daysBack) {
+  daysBack = resolveDays(daysBack);
   const sheet = getOrCreateSheet('Attachment Analysis');
   sheet.clear();
 
@@ -924,7 +938,7 @@ function analyzeAttachments(daysBack = CONFIG.DAYS_TO_ANALYZE) {
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
 
   const query = `has:attachment after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const threads = searchThreads(query);
 
   Logger.log(`Analyzing attachments from ${threads.length} threads...`);
 
@@ -1111,7 +1125,8 @@ function backupAttachmentsToDrive() {
 /**
  * Find duplicate attachments based on content hash
  */
-function findDuplicateAttachments(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+function findDuplicateAttachments(daysBack) {
+  daysBack = resolveDays(daysBack);
   const sheet = getOrCreateSheet('Duplicate Attachments');
   sheet.clear();
 
@@ -1128,7 +1143,7 @@ function findDuplicateAttachments(daysBack = CONFIG.DAYS_TO_ANALYZE) {
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
 
   const query = `has:attachment after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const threads = searchThreads(query);
 
   Logger.log(`Scanning for duplicate attachments in ${threads.length} threads...`);
 
@@ -1274,7 +1289,8 @@ function getAttachmentHash(attachment) {
 /**
  * Create visual dashboard with charts
  */
-function createVisualDashboard(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+function createVisualDashboard(daysBack) {
+  daysBack = resolveDays(daysBack);
   const sheet = getOrCreateSheet('Visual Dashboard');
   sheet.clear();
 
@@ -1292,7 +1308,7 @@ function createVisualDashboard(daysBack = CONFIG.DAYS_TO_ANALYZE) {
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
 
   const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const threads = searchThreads(query);
 
   Logger.log(`Creating dashboard from ${threads.length} threads...`);
 
@@ -1806,7 +1822,8 @@ function createQueryTemplates() {
 /**
  * Generate comprehensive inbox statistics report
  */
-function generateInboxReport(daysBack = CONFIG.DAYS_TO_ANALYZE) {
+function generateInboxReport(daysBack) {
+  daysBack = resolveDays(daysBack);
   const sheet = getOrCreateSheet('Inbox Statistics');
   sheet.clear();
 
@@ -1822,7 +1839,7 @@ function generateInboxReport(daysBack = CONFIG.DAYS_TO_ANALYZE) {
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
 
   const query = `after:${formatDateForQuery(cutoffDate)}`;
-  const threads = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const threads = searchThreads(query);
 
   let totalMessages = 0;
   let totalUnread = 0;
@@ -1978,6 +1995,31 @@ function formatDateForQuery(date) {
   return `${year}/${month}/${day}`;
 }
 
+const GMAIL_SEARCH_LIMIT = 500;
+
+/**
+ * Search Gmail, capped at the 500-thread maximum GmailApp.search accepts
+ */
+function searchThreads(query) {
+  return GmailApp.search(query, 0, Math.min(CONFIG.MAX_THREADS, GMAIL_SEARCH_LIMIT));
+}
+
+/**
+ * Menu clicks and triggers pass an event object as the first argument,
+ * which would otherwise replace the daysBack default.
+ */
+function resolveDays(daysBack) {
+  return typeof daysBack === 'number' && daysBack > 0 ? daysBack : CONFIG.DAYS_TO_ANALYZE;
+}
+
+function getUiOrNull() {
+  try {
+    return SpreadsheetApp.getUi();
+  } catch (e) {
+    return null;
+  }
+}
+
 /**
  * Test function to diagnose date range issues
  * Shows configuration values and calculated dates
@@ -2000,7 +2042,7 @@ function testDateRange() {
   // Test the query with different limits
   const sample10 = GmailApp.search(query, 0, 10);
   const sample100 = GmailApp.search(query, 0, 100);
-  const fullLimit = GmailApp.search(query, 0, CONFIG.MAX_THREADS);
+  const fullLimit = searchThreads(query);
 
   // Build diagnostic message
   const message =
@@ -2032,7 +2074,7 @@ function testDateRange() {
     `If this doesn't look right:\n` +
     `1. Verify you're using the correct Gmail account\n` +
     `2. Check your Gmail web interface\n` +
-    `3. Increase MAX_THREADS if needed\n` +
+    `3. MAX_THREADS can be at most 500 (Gmail's limit)\n` +
     `4. Try a different time period`;
 
   // Show dialog
